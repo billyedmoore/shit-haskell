@@ -3128,8 +3128,10 @@ impl Checker {
                                 let saved_skol_apps = tc.skol_apps.clone();
                                 let saved_skol_kinds = tc.skol_kinds.clone();
                                 let saved_skol_kind_tys = tc.skol_kind_tys.clone();
+                                let mut method_preds: Vec<Pred> = Vec::new();
                                 for (q, d) in mscheme.preds.iter().skip(1).zip(&own) {
                                     let pred = super::types::subst_gen_pred(q, &margs);
+                                    method_preds.push(pred.clone());
                                     tc.add_given(super::Given { pred, ev: Core::Var(d.clone()) });
                                 }
                                 // A class method signature may hide `Pred =>` / `forall` inside a
@@ -3146,8 +3148,12 @@ impl Checker {
                                     &mut peeled_skols,
                                 );
                                 for (pred, d) in extra_givens {
+                                    method_preds.push(pred.clone());
                                     tc.add_given(super::Given { pred, ev: Core::Var(d) });
                                 }
+                                let mut default_skols: Vec<Ty> = margs.iter().skip(info.nparams as usize).cloned().collect();
+                                default_skols.extend(peeled_skols.iter().cloned());
+                                tc.infer_skol_kinds_from_sig(&[&mty], &method_preds, &default_skols);
                                 let mut dargs: Vec<Ty> = head.clone();
                                 while dargs.len() < ds.nvars as usize {
                                     dargs.push(tc.metas.fresh(tc.level));

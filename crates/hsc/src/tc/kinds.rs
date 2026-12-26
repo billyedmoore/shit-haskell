@@ -2354,34 +2354,49 @@ impl Checker {
 
     /// Infers structural kind tags for skolem variables from how they are used in `tys` and
     /// `preds` (e.g. `f` applied to `x` or passed to `f :@@: (x ':&&: xs)` gets kind `->:_`),
-    /// recording any non-wildcard tags not already explicitly annotated in `self.skol_kinds`.
+    /// recording any non-wildcard tags not already explicitly annotated in `self.skol_kinds`
+    /// (or refining an existing tag containing `_` when the inferred tag is strictly more specific).
     pub(super) fn infer_skol_kinds_from_sig(&mut self, tys: &[&Ty], preds: &[super::types::Pred], skolems: &[Ty]) {
-        let mut unannotated: Vec<u32> = Vec::new();
+        let mut targets: Vec<u32> = Vec::new();
         let mut inferred: HashMap<u32, Kind> = HashMap::new();
         for s in skolems {
             if let Ty::Skol(id, _) = s {
-                if !self.skol_kinds.contains_key(id) {
-                    unannotated.push(*id);
-                } else if let Some(k_ty) = self.skol_kind_tys.get(id).cloned() {
-                    if let Some(k) = self.ty_to_kind(&k_ty) {
-                        inferred.insert(*id, k);
+                match self.skol_kinds.get(id) {
+                    None => targets.push(*id),
+                    Some(existing) => {
+                        if existing.contains('_') {
+                            targets.push(*id);
+                        }
+                        if let Some(k_ty) = self.skol_kind_tys.get(id).cloned() {
+                            if let Some(k) = self.ty_to_kind(&k_ty) {
+                                inferred.insert(*id, k);
+                            }
+                        }
                     }
                 }
             }
         }
-        if unannotated.is_empty() {
+        if targets.is_empty() {
             return;
         }
         for t in tys {
             let _ = self.infer_ty_kind(t, &mut inferred);
         }
         self.infer_pred_kinds(preds, &mut inferred);
-        for id in unannotated {
+        for id in targets {
             if let Some(k) = inferred.get(&id) {
                 let z = self.kinds.zonk(k);
                 if let Some(tag) = self.kind_to_tag(&z) {
                     if tag != "_" {
-                        self.skol_kinds.entry(id).or_insert(tag);
+                        match self.skol_kinds.get(&id) {
+                            None => {
+                                self.skol_kinds.insert(id, tag);
+                            }
+                            Some(old) if old != &tag && super::families::kind_at_least_as_general(old, &tag) => {
+                                self.skol_kinds.insert(id, tag);
+                            }
+                            Some(_) => {}
+                        }
                     }
                 }
             }
