@@ -140,6 +140,7 @@ pub(crate) fn lex_for_module(src: &str, exts: &super::extensions::Extensions) ->
     lexer.quasi_quotes = exts.is_on("QuasiQuotes");
     lexer.th_quotes = exts.is_on("TemplateHaskell") || exts.is_on("TemplateHaskellQuotes");
     lexer.multiline_strings = exts.is_on("MultilineStrings");
+    lexer.extended_literals = exts.is_on("ExtendedLiterals");
     lexer.finish()
 }
 
@@ -190,6 +191,7 @@ struct Lexer {
     quasi_quotes: bool,
     th_quotes: bool,
     multiline_strings: bool,
+    extended_literals: bool,
     numeric_separator: Option<super::ast::Loc>,
     unknown_pragmas: Vec<(super::ast::Loc, String)>,
 }
@@ -213,6 +215,7 @@ impl Lexer {
             quasi_quotes: false,
             th_quotes: false,
             multiline_strings: false,
+            extended_literals: false,
             numeric_separator: None,
             unknown_pragmas: Vec::new(),
         }
@@ -456,7 +459,7 @@ impl Lexer {
         if matches!(name.as_str(), "OVERLAPPABLE" | "OVERLAPPING" | "OVERLAPS" | "INCOHERENT") {
             return Ok((nl, Some(Tok::Overlap(name)), PragmaLayout::None));
         }
-        if ["LANGUAGE", "OPTIONS_GHC", "RULES", "INLINE", "NOINLINE", "MINIMAL", "COMPLETE"].contains(&name.as_str()) {
+        if ["LANGUAGE", "OPTIONS_GHC", "RULES", "INLINE", "NOINLINE", "MINIMAL", "COMPLETE", "DEPRECATED"].contains(&name.as_str()) {
             let body_start = body.len() - body.trim_start().len() + name_len;
             let after_name = &body[body_start..];
             let padding = after_name.len() - after_name.trim_start().len();
@@ -472,7 +475,7 @@ impl Lexer {
             } else {
                 after_name.trim().to_string()
             };
-            let layout = if matches!(name.as_str(), "RULES" | "INLINE" | "NOINLINE" | "COMPLETE") {
+            let layout = if matches!(name.as_str(), "RULES" | "INLINE" | "NOINLINE" | "COMPLETE" | "DEPRECATED") {
                 PragmaLayout::Decl
             } else {
                 PragmaLayout::None
@@ -488,7 +491,7 @@ impl Lexer {
         }
         let layout = match name.as_str() {
             "SCC" => PragmaLayout::Scc,
-            "ANN" | "DEPRECATED" | "INLINABLE" | "INLINEABLE" | "OPAQUE" | "SPECIALISE"
+            "ANN" | "INLINABLE" | "INLINEABLE" | "OPAQUE" | "SPECIALISE"
             | "SPECIALIZE" | "WARNING" => PragmaLayout::Decl,
             _ => PragmaLayout::None,
         };
@@ -561,11 +564,32 @@ impl Lexer {
                 let saved = (self.pos, self.line, self.col);
                 self.bump();
                 match self.lex_number()? {
-                    Tok::Prim(p @ (PrimLit::Int(_) | PrimLit::Word(_) | PrimLit::Float(_) | PrimLit::Double(_))) => {
+                    Tok::Prim(
+                        p @ (PrimLit::Int(_)
+                        | PrimLit::Word(_)
+                        | PrimLit::Int8(_)
+                        | PrimLit::Word8(_)
+                        | PrimLit::Int16(_)
+                        | PrimLit::Word16(_)
+                        | PrimLit::Int32(_)
+                        | PrimLit::Word32(_)
+                        | PrimLit::Int64(_)
+                        | PrimLit::Word64(_)
+                        | PrimLit::Float(_)
+                        | PrimLit::Double(_)),
+                    ) => {
                         let neg = |v: String| format!("-{v}");
                         return Ok(Tok::Prim(match p {
                             PrimLit::Int(v) => PrimLit::Int(neg(v)),
                             PrimLit::Word(v) => PrimLit::Word(neg(v)),
+                            PrimLit::Int8(v) => PrimLit::Int8(neg(v)),
+                            PrimLit::Word8(v) => PrimLit::Word8(neg(v)),
+                            PrimLit::Int16(v) => PrimLit::Int16(neg(v)),
+                            PrimLit::Word16(v) => PrimLit::Word16(neg(v)),
+                            PrimLit::Int32(v) => PrimLit::Int32(neg(v)),
+                            PrimLit::Word32(v) => PrimLit::Word32(neg(v)),
+                            PrimLit::Int64(v) => PrimLit::Int64(neg(v)),
+                            PrimLit::Word64(v) => PrimLit::Word64(neg(v)),
                             PrimLit::Float(v) => PrimLit::Float(neg(v)),
                             PrimLit::Double(v) => PrimLit::Double(neg(v)),
                             other => other,
@@ -802,7 +826,7 @@ impl Lexer {
                 let value = to_decimal(&digits, r);
                 return Ok(match hashes {
                     0 => Tok::Int(value),
-                    1 => Tok::Prim(PrimLit::Int(value)),
+                    1 => Tok::Prim(self.take_extended_int_lit(value)),
                     _ => Tok::Prim(PrimLit::Word(value)),
                 });
             }
@@ -838,12 +862,42 @@ impl Lexer {
         let clean: String = text.chars().filter(|c| *c != '_').collect();
         Ok(match (is_float, hashes) {
             (false, 0) => Tok::Int(clean),
-            (false, 1) => Tok::Prim(PrimLit::Int(clean)),
+            (false, 1) => Tok::Prim(self.take_extended_int_lit(clean)),
             (false, _) => Tok::Prim(PrimLit::Word(clean)),
             (true, 0) => Tok::Float(clean),
             (true, 1) => Tok::Prim(PrimLit::Float(clean)),
             (true, _) => Tok::Prim(PrimLit::Double(clean)),
         })
+    }
+
+    fn take_extended_int_lit(&mut self, value: String) -> PrimLit {
+        if !self.extended_literals {
+            return PrimLit::Int(value);
+        }
+        let suffixes: &[(&str, fn(String) -> PrimLit)] = &[
+            ("Word64", PrimLit::Word64),
+            ("Word32", PrimLit::Word32),
+            ("Word16", PrimLit::Word16),
+            ("Word8", PrimLit::Word8),
+            ("Word", PrimLit::Word),
+            ("Int64", PrimLit::Int64),
+            ("Int32", PrimLit::Int32),
+            ("Int16", PrimLit::Int16),
+            ("Int8", PrimLit::Int8),
+            ("Int", PrimLit::Int),
+        ];
+        for &(suf, ctor) in suffixes {
+            let len = suf.len();
+            if suf.chars().enumerate().all(|(i, ch)| self.peek(i) == Some(ch))
+                && !self.peek(len).is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '\'' || c == '#')
+            {
+                for _ in 0..len {
+                    self.bump();
+                }
+                return ctor(value);
+            }
+        }
+        PrimLit::Int(value)
     }
 
     fn lex_string(&mut self) -> Result<Tok, LexError> {

@@ -119,4 +119,6 @@ pub struct Iface {
     pub no_selectors: Vec<GName>,
     /// Safe Haskell classification of this module.
     pub trust: Trust,
+    /// Deprecated entities defined by this module: `(global, is_value) -> message`.
+    pub deprecations: BTreeMap<(GName, bool), String>,
 }

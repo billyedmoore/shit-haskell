@@ -1,0 +1,1 @@
+-Werror=incomplete-patterns -Werror=overlapping-patterns -Werror=unused-imports -Werror=inaccessible-code

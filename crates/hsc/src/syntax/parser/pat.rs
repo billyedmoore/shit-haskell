@@ -132,6 +132,20 @@ impl Parser {
                 }
                 Pat::View(f, Box::new(self.expr_to_pat(*inner)?), loc)
             }
+            Expr::OrPat(alts, loc) => {
+                if !self.exts.is_on("OrPatterns") {
+                    return Err(ParseError {
+                        line: loc.line,
+                        col: loc.col,
+                        msg: "Illegal or-pattern\nEnable OrPatterns to use or-patterns.".into(),
+                    });
+                }
+                let mut pats = Vec::with_capacity(alts.len());
+                for alt in alts {
+                    pats.push(self.expr_to_pat(alt)?);
+                }
+                Pat::Or(pats, loc)
+            }
             Expr::BangPat(inner, loc) => {
                 if !self.exts.is_on("BangPatterns") {
                     return Err(ParseError {
@@ -153,6 +167,7 @@ impl Parser {
                 }
                 Pat::Sig(Box::new(self.expr_to_pat(*inner)?), ty, loc)
             }
+            Expr::EmbType(ty, loc) => Pat::EmbType(ty, loc),
             Expr::RecCon {
                 con,
                 fields,

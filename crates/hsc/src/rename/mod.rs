@@ -98,6 +98,7 @@ pub struct RenameIndex {
     pub fixities: HashMap<GName, (Assoc, u8)>,
     pub no_selectors: HashSet<GName>,
     pub patsyns: HashMap<GName, PatSynDef>,
+    pub deprecations: HashMap<(GName, bool), String>,
 }
 
 impl Default for RenameIndex {
@@ -110,6 +111,7 @@ impl Default for RenameIndex {
             fixities,
             no_selectors: HashSet::default(),
             patsyns: HashMap::default(),
+            deprecations: HashMap::default(),
         }
     }
 }
@@ -138,12 +140,16 @@ impl RenameIndex {
         for (g, d) in &iface.patsyns {
             self.patsyns.insert(g.clone(), d.clone());
         }
+        for (k, msg) in &iface.deprecations {
+            self.deprecations.insert(k.clone(), msg.clone());
+        }
     }
 
     pub fn remove_module(&mut self, module: &str) {
         self.fixities.retain(|g, _| g.module != module);
         self.no_selectors.retain(|g| g.module != module);
         self.patsyns.retain(|g, _| g.module != module);
+        self.deprecations.retain(|(g, _), _| g.module != module);
     }
 }
 
@@ -197,7 +203,9 @@ pub struct Renamer<'a> {
     host_scope: Option<&'a HostQuoteScope>,
     own_patsyns: HashMap<GName, PatSynDef>,
     duplicate_record_fields: bool,
+    disambiguate_record_fields: bool,
     field_selectors: bool,
+    static_min_local_depth: Option<usize>,
     own_no_selectors: HashSet<GName>,
     warn_duplicate_exports: bool,
     /// Optional `-Wunused-*` tracker; `None` when no unused warnings are enabled (zero overhead).
@@ -433,7 +441,9 @@ pub(crate) fn rename_module_with_host_scope(
         counter: 0,
         pat_seen: None,
         duplicate_record_fields,
+        disambiguate_record_fields: extensions.is_on("DisambiguateRecordFields"),
         field_selectors,
+        static_min_local_depth: None,
         own_no_selectors: HashSet::default(),
         warn_duplicate_exports: extensions.warnings.level(crate::diagnostic::Warning::DuplicateExports).is_some(),
         unused,
@@ -732,7 +742,7 @@ impl<'a> Renamer<'a> {
         // Rename declarations.
         let mut decls = Vec::with_capacity(m.decls.len());
         let mut errors = Vec::new();
-        let ordinary = m.decls.into_iter().filter(|d| !matches!(d, Decl::PatSyn { .. } | Decl::PatSynSig { .. }));
+        let ordinary = m.decls.into_iter().filter(|d| !matches!(d, Decl::PatSyn { .. }));
         for d in ordinary {
             match self.rename_top_decl(d) {
                 Ok(decl) => decls.push(decl),
@@ -927,6 +937,19 @@ impl<'a> Renamer<'a> {
                 }
             }
         };
+        let mut deprecations = BTreeMap::new();
+        for (names, msg, _) in &m.deprecations {
+            for (ns_opt, name) in names {
+                for e in self.own.iter().flat_map(|e| std::iter::once(e).chain(e.subs.iter())) {
+                    if e.occ() == name {
+                        let is_val = e.kind.is_value();
+                        if ns_opt.is_none_or(|want_val| want_val == is_val) {
+                            deprecations.insert((e.global.clone(), is_val), msg.clone());
+                        }
+                    }
+                }
+            }
+        }
         let iface = Iface {
             module: self.module.clone(),
             exports,
@@ -934,7 +957,24 @@ impl<'a> Renamer<'a> {
             patsyns,
             no_selectors,
             trust,
+            deprecations,
         };
+        let mut visible_cons = std::collections::HashSet::new();
+        for e in self.vals.values().flatten().chain(self.qvals.values().flatten()) {
+            if e.kind == EntKind::Con {
+                visible_cons.insert(format!("{}.{}", e.global.module, e.global.name));
+            }
+        }
+        for e in &self.own {
+            if e.kind == EntKind::Con {
+                visible_cons.insert(format!("{}.{}", e.global.module, e.global.name));
+            }
+            for sub in &e.subs {
+                if sub.kind == EntKind::Con {
+                    visible_cons.insert(format!("{}.{}", sub.global.module, sub.global.name));
+                }
+            }
+        }
         let module = Module {
             name: m.name,
             exports: m.exports,
@@ -948,6 +988,8 @@ impl<'a> Renamer<'a> {
             rules: Vec::new(),
             has_rules: m.has_rules,
             inlines: Vec::new(),
+            visible_cons: Some(visible_cons),
+            deprecations: Vec::new(),
         };
         Ok((module, iface, warnings))
     }
@@ -1035,6 +1077,18 @@ impl<'a> Renamer<'a> {
                     let found = self.select_import_item(&iface.exports, item, false);
                     match found {
                         Ok(list) => {
+                            if let IEItem::Thing { name, subs: Subs::All | Subs::AllPlus(_) } = item {
+                                if list.iter().all(|e| e.subs.is_empty()) {
+                                    self.warnings.push((
+                                        item_loc,
+                                        format!(
+                                            "The import item ‘{}(..)’ suggests that ‘{}’ has (in-scope) constructors or class methods, but it has none",
+                                            name.name, name.name
+                                        ),
+                                        crate::diagnostic::Warning::DodgyImports,
+                                    ));
+                                }
+                            }
                             if let Some(t) = &mut tracked {
                                 t.push((item, item_loc, Some(list.clone())));
                             }
@@ -1459,6 +1513,18 @@ impl<'a> Renamer<'a> {
         // constructor's field when that is in scope under the qualifier.
         if let Some(x) = con.fields.iter().find(|x| iface::field_label(x) == f.name) {
             let global = QName { qual: Some(con.global.module.clone()), name: x.clone() };
+            if f.qual.is_none()
+                && !self.disambiguate_record_fields
+                && self.vals.get(&f.name).is_some_and(|es| es.len() > 1)
+            {
+                return Err(RnError {
+                    loc,
+                    msg: format!(
+                        "Ambiguous occurrence ‘{}’\nEnable DisambiguateRecordFields to disambiguate record fields.",
+                        f.name
+                    ),
+                });
+            }
             let visible = match &f.qual {
                 None => true,
                 Some(m) => {
@@ -1594,6 +1660,14 @@ impl<'a> Renamer<'a> {
         self.locals.iter().rev().find_map(|s| s.get(occ).cloned())
     }
 
+    fn lookup_local_depth(&self, occ: &str) -> Option<(usize, String)> {
+        self.locals
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, s)| s.get(occ).map(|u| (i, u.clone())))
+    }
+
     fn fresh(&mut self, occ: &str) -> String {
         // Unique across modules: a pattern synonym's definition, renamed in its module, is
         // substituted into others, whose own local names must not capture its names.
@@ -1721,7 +1795,18 @@ impl<'a> Renamer<'a> {
                 return Ok(builtin(&q.name, loc));
             }
             if !con {
-                if let Some(u) = self.lookup_local(&q.name) {
+                if let Some((depth, u)) = self.lookup_local_depth(&q.name) {
+                    if let Some(min_depth) = self.static_min_local_depth {
+                        if depth < min_depth {
+                            return Err(RnError {
+                                loc,
+                                msg: format!(
+                                    "Static form cannot mention local variable ‘{}’",
+                                    q.name
+                                ),
+                            });
+                        }
+                    }
                     if let Some(tracker) = &mut self.unused {
                         tracker.record_local_use(&u);
                     }
@@ -1731,6 +1816,7 @@ impl<'a> Renamer<'a> {
         }
         match self.lookup_global_val(q) {
             Ok(e) => {
+                self.check_deprecated(&e.global, true, loc);
                 if let Some(tracker) = &mut self.unused {
                     tracker.record_global_ref(&e.global, true, q.qual.as_deref());
                 }
@@ -1744,6 +1830,22 @@ impl<'a> Renamer<'a> {
             }
             Err(cands) if cands.is_empty() => Err(self.unbound(q, loc, Ns::Value, con)),
             Err(cands) => Err(self.ambiguous(q, &cands, loc)),
+        }
+    }
+
+    fn check_deprecated(&mut self, global: &GName, is_value: bool, loc: Loc) {
+        if self.in_quote > 0 || global.module == self.module {
+            return;
+        }
+        if let Some(msg) = self.imported.deprecations.get(&(global.clone(), is_value)) {
+            self.warnings.push((
+                loc,
+                format!(
+                    "In the use of ‘{}’ (imported from {}):\nDeprecated: \"{}\"",
+                    global.name, global.module, msg
+                ),
+                crate::diagnostic::Warning::Deprecations,
+            ));
         }
     }
 
@@ -1826,6 +1928,7 @@ impl<'a> Renamer<'a> {
             if bare.starts_with(|c: char| c.is_uppercase() || c == ':') {
                 return match constructor {
                     Ok(e) if e.kind == EntKind::Con => {
+                        self.check_deprecated(&e.global, true, loc);
                         if let Some(tracker) = &mut self.unused {
                             tracker.record_global_ref(&e.global, true, q.qual.as_deref());
                         }
@@ -1848,6 +1951,7 @@ impl<'a> Renamer<'a> {
         }
         match self.lookup_global(q, Ns::Type) {
             Ok(e) => {
+                self.check_deprecated(&e.global, false, loc);
                 if let Some(tracker) = &mut self.unused {
                     tracker.record_global_ref(&e.global, false, q.qual.as_deref());
                 }
@@ -1859,6 +1963,7 @@ impl<'a> Renamer<'a> {
             // With DataKinds, a constructor can also be promoted without a tick.
             Err(c) if c.is_empty() => match self.lookup_global(q, Ns::Value) {
                 Ok(e) if e.kind == EntKind::Con && self.data_kinds => {
+                    self.check_deprecated(&e.global, true, loc);
                     if let Some(tracker) = &mut self.unused {
                         tracker.record_global_ref(&e.global, true, q.qual.as_deref());
                     }
@@ -2006,8 +2111,10 @@ impl<'a> Renamer<'a> {
             Pat::As(_, inner, _)
             | Pat::Bang(inner, _)
             | Pat::Sig(inner, _, _)
+            | Pat::PatSyn(_, inner, _, _)
             | Pat::View(_, inner, _) => self.is_irrefutable_pat(inner),
             Pat::Tuple(ps, _) => ps.iter().all(|p| self.is_irrefutable_pat(p)),
+            Pat::Or(ps, _) => ps.iter().any(|p| self.is_irrefutable_pat(p)),
             Pat::Con(q, args, _) => self.is_single_con(q) && args.iter().all(|p| self.is_irrefutable_pat(p)),
             Pat::Rec { con, fields, .. } => {
                 self.is_single_con(con)
@@ -2247,6 +2354,29 @@ impl<'a> Renamer<'a> {
         Ok(())
     }
 
+    fn check_shadow(&mut self, occ: &str, loc: Loc, include_top: bool) {
+        if self.in_quote > 0
+            || occ.is_empty()
+            || occ.starts_with('_')
+            || occ.contains('%')
+            || occ.starts_with('$')
+        {
+            return;
+        }
+        let scopes = if include_top {
+            &self.locals[..]
+        } else {
+            &self.locals[..self.locals.len().saturating_sub(1)]
+        };
+        if scopes.iter().any(|s| s.contains_key(occ)) {
+            self.warnings.push((
+                loc,
+                format!("This binding for ‘{occ}’ shadows the existing binding"),
+                crate::diagnostic::Warning::NameShadowing,
+            ));
+        }
+    }
+
     fn bind(&mut self, occ: &str, loc: Loc, mode: BindMode) -> RR<String> {
         if let Some(seen) = &mut self.pat_seen {
             if !seen.insert(occ.to_string()) {
@@ -2259,6 +2389,7 @@ impl<'a> Renamer<'a> {
         match mode {
             BindMode::Top => Ok(occ.to_string()),
             BindMode::Fresh => {
+                self.check_shadow(occ, loc, true);
                 let u = self.fresh(occ);
                 if self.locals.is_empty() {
                     self.push();
@@ -2379,8 +2510,18 @@ impl<'a> Renamer<'a> {
                 return Err(RnError { loc, msg: "A declaration splice needs TemplateHaskell".into() })
             }
             // Pattern synonyms are resolved away before declarations are renamed.
-            Decl::PatSyn { loc, .. } | Decl::PatSynSig { loc, .. } => {
+            Decl::PatSyn { loc, .. } => {
                 return Err(RnError { loc, msg: "internal: pattern synonym reached the declaration pass".into() })
+            }
+            Decl::PatSynSig { names, ty, loc } => {
+                let prev_owners = self.unused.as_mut().map(|u| {
+                    u.set_top_owners(names.iter().map(|n| (n.clone(), true)).collect())
+                });
+                let renamed = self.partial_signature(ty, self.named_wildcards);
+                if let (Some(u), Some(prev)) = (&mut self.unused, prev_owners) {
+                    u.set_top_owners(prev);
+                }
+                Decl::PatSynSig { names, ty: renamed?, loc }
             }
             Decl::Many(_) => return Err(RnError { loc: Loc::default(), msg: "internal: grouped declarations reached the renamer".into() }),
             Decl::Sig { names, ty, loc } => {
@@ -3162,6 +3303,7 @@ impl<'a> Renamer<'a> {
                             msg: format!("Conflicting definitions for ‘{name}’"),
                         });
                     }
+                    self.check_shadow(name, *loc, false);
                     let u = self.fresh(name);
                     if track_local {
                         group_uniques.insert(u.clone());
@@ -3176,6 +3318,7 @@ impl<'a> Renamer<'a> {
                                 msg: format!("Conflicting definitions for ‘{v}’"),
                             });
                         }
+                        self.check_shadow(&v, loc, false);
                         let u = self.fresh(&v);
                         if track_local {
                             group_uniques.insert(u.clone());
@@ -3751,7 +3894,34 @@ impl<'a> Renamer<'a> {
             }
             Expr::Lit(l @ (Lit::Int(_) | Lit::Frac(_)), loc) if self.rebindable => self.rebound_literal(l, loc)?,
             Expr::Lit(l, loc) => Expr::Lit(l, loc),
-            Expr::App(f, a) => Expr::App(Box::new(self.expr(*f)?), Box::new(self.expr(*a)?)),
+            Expr::App(f, a) => {
+                let is_static_body = {
+                    let mut cur = f.as_ref();
+                    let mut nargs = 0usize;
+                    while let Expr::App(inner, _) = cur {
+                        nargs += 1;
+                        cur = inner.as_ref();
+                    }
+                    nargs == 5
+                        && matches!(
+                            cur,
+                            Expr::Var(q, _)
+                                if q.qual.as_deref() == Some("%G:GHC.Internal.StaticPtr")
+                                    && q.name == "mkStaticPtr#"
+                        )
+                };
+                let rf = self.expr(*f)?;
+                let ra = if is_static_body {
+                    let prev = self.static_min_local_depth;
+                    self.static_min_local_depth = Some(self.locals.len());
+                    let res = self.expr(*a);
+                    self.static_min_local_depth = prev;
+                    res?
+                } else {
+                    self.expr(*a)?
+                };
+                Expr::App(Box::new(rf), Box::new(ra))
+            }
             Expr::TyApp(e, t, loc) => {
                 if self.reject_expr_tyapp {
                     let is_synthetic_field_or_label = matches!(
@@ -3771,6 +3941,7 @@ impl<'a> Renamer<'a> {
                 }
                 Expr::TyApp(Box::new(self.expr(*e)?), self.ty(t)?, loc)
             }
+            Expr::EmbType(t, loc) => Expr::EmbType(self.ty(t)?, loc),
             Expr::OpChain(items, loc) => self.op_chain(items, loc)?,
             Expr::Lam(pats, body, loc) => {
                 let depth = self.locals.len();
@@ -3922,7 +4093,9 @@ impl<'a> Renamer<'a> {
                         let arg = match value {
                             Some(Some(x)) => self.expr(x)?,
                             Some(None) => self.expr(Expr::Var(QName::unqual(occ.clone()), loc))?,
-                            None if dotdot => self.expr(Expr::Var(QName::unqual(occ.clone()), loc))?,
+                            None if dotdot && self.lookup_local(&occ).is_some() => {
+                                self.expr(Expr::Var(QName::unqual(occ.clone()), loc))?
+                            }
                             None => self.expr(Expr::App(
                                 Box::new(Expr::Var(QName { qual: Some("%Base".into()), name: "error".into() }, loc)),
                                 Box::new(Expr::Lit(Lit::Str(format!("Missing field in record construction {occ}")), loc)),
@@ -3947,7 +4120,7 @@ impl<'a> Renamer<'a> {
                 if dotdot {
                     for f in &entity.fields {
                         let label = iface::field_label(f).to_string();
-                        if !given.contains(&label) {
+                        if !given.contains(&label) && self.lookup_local(&label).is_some() {
                             if self.unused.is_some() {
                                 let used_qual =
                                     if self.unused.as_ref().is_some_and(|u| u.warn_imports) {
@@ -4031,7 +4204,11 @@ impl<'a> Renamer<'a> {
                 Expr::Sig(Box::new(res?), t, loc)
             }
             Expr::Wild(loc) => Expr::Wild(loc),
-            Expr::AsPat(_, _, loc) | Expr::LazyPat(_, loc) | Expr::BangPat(_, loc) | Expr::ViewPat(_, _, loc) => {
+            Expr::AsPat(_, _, loc)
+            | Expr::LazyPat(_, loc)
+            | Expr::BangPat(_, loc)
+            | Expr::ViewPat(_, _, loc)
+            | Expr::OrPat(_, loc) => {
                 return Err(RnError {
                     loc,
                     msg: "Pattern syntax in expression context".into(),
@@ -4159,8 +4336,9 @@ impl<'a> Renamer<'a> {
                             ),
                         });
                     }
+                    let irref_args = val_out.iter().all(is_syntactically_irrefutable);
                     let out = typed_args(val_out, &def.arg_types, loc);
-                    return Ok(subst_pat(&def.pat, &def.params, &out));
+                    return Ok(Pat::PatSyn(cq, Box::new(subst_pat(&def.pat, &def.params, &out)), irref_args, loc));
                 }
                 Pat::Con(cq, out, loc)
             }
@@ -4211,8 +4389,9 @@ impl<'a> Renamer<'a> {
                         }
                         out.push(renamed?);
                     }
+                    let irref_args = out.iter().all(is_syntactically_irrefutable);
                     let out = typed_args(out, &def.arg_types, loc);
-                    return Ok(subst_pat(&def.pat, &def.params, &out));
+                    return Ok(Pat::PatSyn(cq, Box::new(subst_pat(&def.pat, &def.params, &out)), irref_args, loc));
                 }
                 let entity = self.lookup_entity(&con, loc)?;
                 let mut out = Vec::new();
@@ -4291,6 +4470,23 @@ impl<'a> Renamer<'a> {
                 Pat::Sig(Box::new(p), t, loc)
             }
             Pat::View(e, p, loc) => Pat::View(Box::new(self.expr(*e)?), Box::new(self.pat(*p, mode)?), loc),
+            Pat::Or(ps, loc) => {
+                let mut out = Vec::with_capacity(ps.len());
+                for p in ps {
+                    let rp = self.pat(p, mode)?;
+                    let mut bound = Vec::new();
+                    collect_pat_vars(&rp, &mut bound);
+                    if !bound.is_empty() {
+                        let names: Vec<_> = bound.iter().map(|(v, _)| v.as_str()).collect();
+                        return Err(RnError {
+                            loc,
+                            msg: format!("Or-patterns cannot bind variables: {}", names.join(", ")),
+                        });
+                    }
+                    out.push(rp);
+                }
+                Pat::Or(out, loc)
+            }
             Pat::Splice(e, loc) => {
                 if self.stage <= 0 {
                     return Err(RnError { loc, msg: "A pattern splice needs TemplateHaskell".into() });
@@ -4304,6 +4500,14 @@ impl<'a> Renamer<'a> {
                 let t = self.ty(t)?;
                 t.extend_variable_scope(&mut self.scoped_tyvars);
                 Pat::TyArg(t, loc)
+            }
+            Pat::EmbType(t, loc) => {
+                let t = self.ty(t)?;
+                t.extend_variable_scope(&mut self.scoped_tyvars);
+                Pat::EmbType(t, loc)
+            }
+            Pat::PatSyn(q, inner, irref, loc) => {
+                Pat::PatSyn(q, Box::new(self.pat(*inner, mode)?), irref, loc)
             }
             Pat::OpChain(items, loc) => {
                 let mut toks: Vec<Tk<Pat, QName>> = Vec::with_capacity(items.len());
@@ -4341,7 +4545,10 @@ impl<'a> Renamer<'a> {
             Pat::Con(q, args, loc) if args.len() == 2 => {
                 let args: Vec<Pat> = args.into_iter().map(|a| self.expand_infix_patsyns(a)).collect();
                 match self.patsyn_of(&q) {
-                    Some(def) if def.params.len() == 2 => subst_pat(&def.pat, &def.params, &typed_args(args, &def.arg_types, loc)),
+                    Some(def) if def.params.len() == 2 => {
+                        let irref_args = args.iter().all(is_syntactically_irrefutable);
+                        Pat::PatSyn(q, Box::new(subst_pat(&def.pat, &def.params, &typed_args(args, &def.arg_types, loc))), irref_args, loc)
+                    }
                     _ => Pat::Con(q, args, loc),
                 }
             }
@@ -4590,10 +4797,15 @@ impl<'a> Renamer<'a> {
                 }
                 *dotdot = false;
             }
-            Pat::View(_, inner, _) | Pat::As(_, inner, _) | Pat::Lazy(inner, _) | Pat::Bang(inner, _) | Pat::Sig(inner, _, _) => {
+            Pat::View(_, inner, _)
+            | Pat::As(_, inner, _)
+            | Pat::Lazy(inner, _)
+            | Pat::Bang(inner, _)
+            | Pat::Sig(inner, _, _)
+            | Pat::PatSyn(_, inner, _, _) => {
                 self.expand_wildcards(inner, wildcard_vars)
             }
-            Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) => {
+            Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Or(ps, _) => {
                 for x in ps {
                     self.expand_wildcards(x, wildcard_vars.as_deref_mut());
                 }
@@ -4859,7 +5071,21 @@ impl<'a> Renamer<'a> {
                     let mut with_subs = e.clone();
                     with_subs.subs = match subs {
                         Subs::None => Vec::new(),
-                        Subs::All => self.children_in_scope(&e),
+                        Subs::All => {
+                            let all = self.children_in_scope(&e);
+                            if all.is_empty() {
+                                warnings.push((
+                                    loc,
+                                    format!(
+                                        "The export item ‘{}(..)’ suggests that ‘{}’ has (in-scope) constructors or class methods, but it has none",
+                                        e.occ(),
+                                        e.occ()
+                                    ),
+                                    Warning::DodgyExports,
+                                ));
+                            }
+                            all
+                        }
                         Subs::AllPlus(extra) => {
                             let mut all = self.children_in_scope(&e);
                             warn_repeated_children(&all, extra, loc, warnings);
@@ -5260,7 +5486,7 @@ pub fn pat_vars(p: &Pat) -> Vec<(String, Loc)> {
 fn collect_pat_vars(p: &Pat, out: &mut Vec<(String, Loc)>) {
     match p {
         Pat::Var(v, l) => out.push((v.clone(), *l)),
-        Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::Splice(..) | Pat::View(..) | Pat::TyArg(..) => {
+        Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::Splice(..) | Pat::View(..) | Pat::TyArg(..) | Pat::EmbType(..) => {
             if let Pat::View(_, inner, _) = p {
                 collect_pat_vars(inner, out);
             }
@@ -5274,12 +5500,14 @@ fn collect_pat_vars(p: &Pat, out: &mut Vec<(String, Loc)>) {
                 }
             }
         }
-        Pat::Tuple(ps, _) | Pat::List(ps, _) => ps.iter().for_each(|a| collect_pat_vars(a, out)),
+        Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Or(ps, _) => ps.iter().for_each(|a| collect_pat_vars(a, out)),
         Pat::As(v, inner, l) => {
             out.push((v.clone(), *l));
             collect_pat_vars(inner, out);
         }
-        Pat::Lazy(inner, _) | Pat::Bang(inner, _) | Pat::Sig(inner, _, _) => collect_pat_vars(inner, out),
+        Pat::Lazy(inner, _) | Pat::Bang(inner, _) | Pat::Sig(inner, _, _) | Pat::PatSyn(_, inner, _, _) => {
+            collect_pat_vars(inner, out)
+        }
         Pat::OpChain(items, _) => {
             for it in items {
                 if let PatOpItem::Operand(p) = it {
@@ -5287,6 +5515,19 @@ fn collect_pat_vars(p: &Pat, out: &mut Vec<(String, Loc)>) {
                 }
             }
         }
+    }
+}
+
+/// True when a pattern argument to a pattern synonym imposes no additional refutability
+/// (variables, wildcards, lazy patterns, type args, or wrappers around them).
+fn is_syntactically_irrefutable(p: &Pat) -> bool {
+    match p {
+        Pat::Wild(_) | Pat::Var(..) | Pat::Lazy(..) | Pat::TyArg(..) | Pat::EmbType(..) => true,
+        Pat::As(_, inner, _)
+        | Pat::Bang(inner, _)
+        | Pat::Sig(inner, _, _)
+        | Pat::PatSyn(_, inner, _, _) => is_syntactically_irrefutable(inner),
+        _ => false,
     }
 }
 
@@ -5480,7 +5721,8 @@ fn pat_to_expr(p: &Pat) -> Option<Expr> {
             dotdot: *dotdot,
             loc: *loc,
         },
-        Pat::Wild(_) | Pat::As(..) | Pat::View(..) | Pat::TyArg(..) => return None,
+        Pat::Wild(_) | Pat::As(..) | Pat::View(..) | Pat::Or(..) | Pat::TyArg(..) | Pat::EmbType(..) => return None,
+        Pat::PatSyn(_, inner, _, _) => pat_to_expr(inner)?,
     })
 }
 
@@ -5496,6 +5738,7 @@ fn conjoin(arg: &Pat, q: Pat, loc: Loc) -> Pat {
         Pat::As(x, inner, _) => Pat::As(x.clone(), Box::new(conjoin(inner, q, loc)), loc),
         Pat::Bang(inner, l) => Pat::Bang(Box::new(conjoin(inner, q, loc)), *l),
         Pat::Sig(inner, t, l) => Pat::Sig(Box::new(conjoin(inner, q, loc)), t.clone(), *l),
+        Pat::PatSyn(c, inner, irref, l) => Pat::PatSyn(c.clone(), Box::new(conjoin(inner, q, loc)), *irref, *l),
         _ => {
             let v = "patsyn%dup".to_string();
             let var = || Expr::Var(QName::unqual(v.clone()), loc);
@@ -5514,7 +5757,7 @@ fn subst_pat(p: &Pat, params: &[String], args: &[Pat]) -> Pat {
             Some(i) => args[i].clone(),
             None => Pat::Var(v.clone(), *loc),
         },
-        Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::OpChain(..) | Pat::Splice(..) | Pat::TyArg(..) => p.clone(),
+        Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::OpChain(..) | Pat::Splice(..) | Pat::TyArg(..) | Pat::EmbType(..) => p.clone(),
         Pat::Con(q, ps, loc) => Pat::Con(q.clone(), ps.iter().map(s).collect(), *loc),
         Pat::Rec { con, fields, dotdot, loc } => Pat::Rec {
             con: con.clone(),
@@ -5524,6 +5767,7 @@ fn subst_pat(p: &Pat, params: &[String], args: &[Pat]) -> Pat {
         },
         Pat::Tuple(ps, loc) => Pat::Tuple(ps.iter().map(s).collect(), *loc),
         Pat::List(ps, loc) => Pat::List(ps.iter().map(s).collect(), *loc),
+        Pat::Or(ps, loc) => Pat::Or(ps.iter().map(s).collect(), *loc),
         // A parameter bound by an as-pattern (`p@C{..}`): the argument pattern matches the
         // whole value too (ghc-lib-parser's `mi_mod_info@IfaceModInfo{..}`).
         Pat::As(v, q, loc) => match params.iter().position(|x| x == v) {
@@ -5534,6 +5778,7 @@ fn subst_pat(p: &Pat, params: &[String], args: &[Pat]) -> Pat {
         Pat::Bang(q, loc) => Pat::Bang(Box::new(s(q)), *loc),
         Pat::Sig(q, t, loc) => Pat::Sig(Box::new(s(q)), t.clone(), *loc),
         Pat::View(e, q, loc) => Pat::View(e.clone(), Box::new(s(q)), *loc),
+        Pat::PatSyn(c, q, irref, loc) => Pat::PatSyn(c.clone(), Box::new(s(q)), *irref, *loc),
     }
 }
 
@@ -5688,6 +5933,11 @@ fn wild_tyvars_in_expr(e: &mut Expr, vars: &[String]) {
             wild_tyvars_in_expr(f, vars);
             wild_tyvars_in_expr(a, vars);
         }
+        Expr::OrPat(alts, _) => {
+            for a in alts {
+                wild_tyvars_in_expr(a, vars);
+            }
+        }
         Expr::TyApp(f, t, _) | Expr::Sig(f, t, _) => {
             wild_tyvars_in_expr(f, vars);
             wild_tyvars_in_type(t, vars, &mut Vec::new());
@@ -5780,7 +6030,7 @@ fn wild_tyvars_in_stmts(stmts: &mut [Stmt], vars: &[String]) {
 
 fn wild_tyvars_in_pat(p: &mut Pat, vars: &[String]) {
     match p {
-        Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) => {
+        Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Or(ps, _) => {
             ps.iter_mut().for_each(|x| wild_tyvars_in_pat(x, vars));
         }
         Pat::Rec { fields, .. } => {
@@ -5788,7 +6038,7 @@ fn wild_tyvars_in_pat(p: &mut Pat, vars: &[String]) {
                 if let Some(x) = fp { wild_tyvars_in_pat(x, vars); }
             }
         }
-        Pat::As(_, x, _) | Pat::Lazy(x, _) | Pat::Bang(x, _) => wild_tyvars_in_pat(x, vars),
+        Pat::As(_, x, _) | Pat::Lazy(x, _) | Pat::Bang(x, _) | Pat::PatSyn(_, x, _, _) => wild_tyvars_in_pat(x, vars),
         Pat::Sig(x, t, _) => {
             wild_tyvars_in_pat(x, vars);
             wild_tyvars_in_type(t, vars, &mut Vec::new());
@@ -5831,8 +6081,12 @@ fn pat_con_names(p: &Pat, out: &mut Vec<String>) {
             out.push(con.name.clone());
             fields.iter().filter_map(|(_, x)| x.as_ref()).for_each(|x| pat_con_names(x, out));
         }
-        Pat::Tuple(ps, _) | Pat::List(ps, _) => ps.iter().for_each(|x| pat_con_names(x, out)),
+        Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Or(ps, _) => ps.iter().for_each(|x| pat_con_names(x, out)),
         Pat::As(_, x, _) | Pat::Lazy(x, _) | Pat::Bang(x, _) | Pat::Sig(x, _, _) | Pat::View(_, x, _) => pat_con_names(x, out),
+        Pat::PatSyn(q, x, _, _) => {
+            out.push(q.name.clone());
+            pat_con_names(x, out);
+        }
         Pat::OpChain(items, _) => {
             for it in items {
                 match it {
@@ -5958,7 +6212,9 @@ fn scope_renamer<'a>(
         counter: 0,
         pat_seen: None,
         duplicate_record_fields: extensions.is_on("DuplicateRecordFields"),
+        disambiguate_record_fields: extensions.is_on("DisambiguateRecordFields"),
         field_selectors: extensions.is_on("FieldSelectors"),
+        static_min_local_depth: None,
         own_no_selectors: HashSet::default(),
         warn_duplicate_exports: false,
         boot: false,
@@ -6211,6 +6467,7 @@ mod safe_haskell_rename_tests {
                 patsyns: BTreeMap::new(),
                 no_selectors: Vec::new(),
                 trust: Trust::Unsafe,
+                deprecations: BTreeMap::new(),
             },
         );
         let index = RenameIndex::default();

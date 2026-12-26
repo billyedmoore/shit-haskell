@@ -25,6 +25,7 @@ pub enum CPat {
     Bang(Box<CPat>),
     Lazy(Box<CPat>),
     View(Core, Box<CPat>),
+    Or(Vec<CPat>),
 }
 
 #[derive(Clone, Debug)]
@@ -241,6 +242,7 @@ fn pat_can_fail(p: &CPat) -> bool {
     match p {
         CPat::Wild | CPat::Var(_) | CPat::Lazy(_) => false,
         CPat::As(_, sub) | CPat::Bang(sub) | CPat::View(_, sub) => pat_can_fail(sub),
+        CPat::Or(alts) => alts.iter().all(pat_can_fail),
         CPat::Con(..) | CPat::Ordered(..) | CPat::Test(_) | CPat::Lit(_) => true,
     }
 }
@@ -401,6 +403,36 @@ fn match_one(s: &str, p: &CPat, success: Core, fail: &Core, fresh: Fresh) -> Cor
                 Box::new(inner),
             )
         }
+        CPat::Or(alts) => match alts.as_slice() {
+            [] => fail.clone(),
+            [one] => match_one(s, one, success, fail, fresh),
+            many => {
+                let ok = fresh("or_ok");
+                let u = fresh("u");
+                let jump_ok = Core::App(
+                    Box::new(Core::Var(ok.clone())),
+                    Box::new(Core::Con("Builtin.()".into(), vec![])),
+                );
+                let mut acc = fail.clone();
+                let mut joins = Vec::new();
+                for (idx, alt) in many.iter().enumerate().rev() {
+                    let (join, fallthrough) = if idx + 1 < many.len() {
+                        share_fallthrough(acc, true, fresh)
+                    } else {
+                        (None, acc)
+                    };
+                    if let Some(j) = join {
+                        joins.push(j);
+                    }
+                    acc = match_one(s, alt, jump_ok.clone(), &fallthrough, fresh);
+                }
+                let mut code = acc;
+                for join in joins.into_iter().rev() {
+                    code = wrap_fallthrough(Some(join), code);
+                }
+                Core::Let(vec![(ok, Core::Lam(u, Box::new(success)))], Box::new(code))
+            }
+        },
     }
 }
 
@@ -443,6 +475,7 @@ pub fn cpat_vars(p: &CPat, out: &mut Vec<String>) {
         }
         CPat::Con(_, subs) | CPat::Ordered(_, subs, _) => subs.iter().for_each(|s| cpat_vars(s, out)),
         CPat::Bang(sub) | CPat::Lazy(sub) | CPat::View(_, sub) => cpat_vars(sub, out),
+        CPat::Or(alts) => alts.iter().for_each(|a| cpat_vars(a, out)),
     }
 }
 

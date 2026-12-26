@@ -37,6 +37,19 @@ fn is_numeric_class(class: &str) -> bool {
         )
 }
 
+/// Additional interactive/standard classes that trigger defaulting under `ExtendedDefaultRules`.
+fn is_extended_default_class(class: &str) -> bool {
+    if is_numeric_class(class) {
+        return true;
+    }
+    let unqualified = class.rsplit('.').next().unwrap_or(class);
+    let is_std = class.starts_with("GHC.Internal.")
+        || class.starts_with("GHC.Classes.")
+        || class.starts_with("GHC.Show.")
+        || class.starts_with("Base.");
+    is_std && matches!(unqualified, "Show" | "Eq" | "Ord" | "Foldable" | "Traversable")
+}
+
 /// The class of equality constraints `a ~ b` (the builtin type operator `~`). Their evidence is
 /// a unit value; a wanted one is solved by unification and a given one refines rigid variables.
 pub const EQ_CLASS: &str = "Builtin.~";
@@ -1429,6 +1442,20 @@ impl Checker {
                 // whose dictionary must be forwarded rather than replaced by unit.
                 if let Some(ev) = self.find_given(&pred) {
                     binds.push((w.ev.clone(), ev));
+                    continue;
+                }
+                if pred.class == "TypeError" || pred.class.ends_with(".TypeError") {
+                    if self.has_insoluble_given() {
+                        binds.push((w.ev.clone(), Core::Fail("TypeError".into())));
+                        continue;
+                    }
+                    if keep_unsolved {
+                        residual.push(Wanted { pred, ..w });
+                        continue;
+                    }
+                    let msg = format!("Custom type error: {}", self.show_pred(&pred));
+                    errs.push(super::TcError { loc: w.loc, msg });
+                    binds.push((w.ev.clone(), Core::Fail("TypeError".into())));
                     continue;
                 }
                 if keep_unsolved {
@@ -3474,6 +3501,84 @@ impl Checker {
         }
     }
 
+    /// Rejects pattern binders whose type has a representation-polymorphic `TYPE r` kind
+    /// (GHC-55287: a representation-polymorphic binder does not have a fixed RuntimeRep).
+    pub(super) fn check_fixed_runtime_rep_binder(&mut self, ty: &Ty, loc: super::Loc) -> TR<()> {
+        let t = self.metas.zonk(ty);
+        let (head, args) = t.split_apps();
+        if !args.is_empty() {
+            return Ok(());
+        }
+        let Ty::Skol(id, _) = head else {
+            return Ok(());
+        };
+        let Some(k_ty) = self.skol_kind_tys.get(id).cloned() else {
+            return Ok(());
+        };
+        let k_norm = self.normalize(&self.metas.zonk(&k_ty));
+        let (k_head, k_args) = k_norm.split_apps();
+        let is_type_con = matches!(
+            k_head,
+            Ty::Con(c)
+                if matches!(
+                    c.as_str(),
+                    "GHC.Prim.TYPE"
+                        | "GHC.Types.TYPE"
+                        | "GHC.Exts.TYPE"
+                        | "GHC.Internal.Types.TYPE"
+                        | "GHC.Internal.Prim.TYPE"
+                )
+        );
+        if !is_type_con || k_args.len() != 1 {
+            return Ok(());
+        }
+        let k_tag = self.ty_to_kind_tag(&k_norm);
+        if runtime_rep_of_kind_tag(&k_tag).is_some() {
+            return Ok(());
+        }
+        if matches!(self.skol_rep_from_givens(&t), Some(TypeRep::Concrete(_))) {
+            return Ok(());
+        }
+        let shown = self.show(&t);
+        Err(super::TcError {
+            loc,
+            msg: format!(
+                "A representation-polymorphic type is not allowed here:\n  Binder has type ‘{shown}’ with non-fixed runtime representation"
+            ),
+        })
+    }
+
+    /// Rejects instantiating a lifted `Type`-kinded type variable with an unlifted type
+    /// (`Int#`, `(# Int# | Double# #)`, `UnliftedType`, etc.) (`[GHC-18872]`).
+    pub(super) fn check_lifted_instantiations(&mut self) {
+        let checks = std::mem::take(&mut self.lifted_checks);
+        for (ty, loc) in checks {
+            let t = self.metas.zonk(&ty);
+            let stripped = t.strip_kind_sig();
+            let (head, _args) = stripped.split_apps();
+            let is_unlifted_sum = matches!(head, Ty::Con(c) if c.starts_with("Builtin.(#|"));
+            let rep = self.type_rep_of(&t);
+            let is_unlifted_rep = matches!(
+                rep,
+                TypeRep::Concrete(ref r) if r != "BoxedRep Lifted"
+            );
+            let is_incompatible_kind = matches!(rep, TypeRep::Incompatible);
+            if is_unlifted_sum || is_unlifted_rep || is_incompatible_kind {
+                let shown = self.show(&t);
+                let msg = if is_incompatible_kind && !is_unlifted_sum {
+                    format!(
+                        "Expected a type of kind ‘Type’, but ‘{shown}’ does not have kind ‘Type’"
+                    )
+                } else {
+                    format!(
+                        "Couldn't match a lifted type with an unlifted type:\n  Expected a lifted type (kind ‘Type’), got unlifted ‘{shown}’"
+                    )
+                };
+                self.record_error(super::TcError { loc, msg });
+            }
+        }
+    }
+
     /// Classifies a type's `RuntimeRep` for matching `TYPE <rep>`-indexed instance heads:
     /// concrete rep (`"BoxedRep Lifted"`, `"BoxedRep Unlifted"`, `"IntRep"`, ...), known
     /// incompatible (levity-polymorphic `TYPE r` or non-`TYPE` kind), or open/unknown.
@@ -4053,11 +4158,20 @@ impl Checker {
                 // OverloadedStrings: a type that `IsString` constrains defaults to `String`, as GHC
                 // defaults it (`putQ "text"` in a splice).
                 let string_like = self.overloaded_strings && preds_on_m.iter().any(|p| p.class == "GHC.Internal.Data.String.IsString");
-                if !string_like && !preds_on_m.iter().any(|p| is_numeric_class(&p.class)) {
+                let extended_like = self.extended_default_rules
+                    && preds_on_m.iter().any(|p| is_extended_default_class(&p.class));
+                if !string_like && !extended_like && !preds_on_m.iter().any(|p| is_numeric_class(&p.class)) {
                     continue;
                 }
                 let cands: Vec<Ty> = if let Some(defaults) = &self.numeric_defaults {
                     defaults.clone()
+                } else if self.extended_default_rules {
+                    let mut v = vec![Ty::con("Builtin.()"), Ty::con(super::types::LIST)];
+                    if self.overloaded_strings {
+                        v.push(Ty::app(Ty::con(super::types::LIST), Ty::con("GHC.Types.Char")));
+                    }
+                    v.extend(DEFAULT_CANDIDATES.iter().map(|c| Ty::con(c)));
+                    v
                 } else if string_like {
                     vec![Ty::app(Ty::con(super::types::LIST), Ty::con("GHC.Types.Char"))]
                 } else {
@@ -4081,6 +4195,21 @@ impl Checker {
                         .is_some()
                     });
                     if ok {
+                        let loc = residual
+                            .iter()
+                            .find(|w| {
+                                self.defaulting_view(&w.pred)
+                                    .args
+                                    .iter()
+                                    .any(|a| matches!(self.metas.prune(a), Ty::Meta(x) if x == m))
+                            })
+                            .map(|w| w.loc)
+                            .unwrap_or_default();
+                        self.warnings.push((
+                            loc,
+                            format!("Defaulting type variable to type ‘{}’", self.show(&cand_ty)),
+                            crate::diagnostic::Warning::TypeDefaults,
+                        ));
                         self.metas.set_subst(m, Some(cand_ty));
                         progress = true;
                         break;
@@ -4101,8 +4230,19 @@ impl Checker {
         for w in residual {
             if w.pred.class == "GHC.Types.Coercible" {
                 if w.pred.args.len() == 2 {
-                    if let CoerceResult::Fail(msg) = self.check_coercible(&w.pred.args[0], &w.pred.args[1]) {
-                        return Err(TcError { loc: w.loc, msg });
+                    match self.check_coercible(&w.pred.args[0], &w.pred.args[1]) {
+                        CoerceResult::Fail(msg) => return Err(TcError { loc: w.loc, msg }),
+                        CoerceResult::Defer
+                            if !self.has_metas(&w.pred.args[0])
+                                && !self.has_metas(&w.pred.args[1])
+                                && !self.has_open_coercible_given() =>
+                        {
+                            return Err(TcError {
+                                loc: w.loc,
+                                msg: format!("Could not deduce ‘{}’", self.show_pred(&w.pred)),
+                            });
+                        }
+                        _ => {}
                     }
                 }
                 coerce_binds.push((w.ev, Core::Con("Builtin.()".into(), vec![])));
@@ -4423,13 +4563,21 @@ impl Checker {
 
     /// Returns the role of parameter `idx` of `tycon`, honouring explicit `type role`
     /// annotations and inferring roles from constructor definitions when unannotated.
+    /// Returns the resolved roles (explicit annotation or inferred) for all parameters of `tycon`.
+    pub fn resolved_tycon_roles(&self, tycon: &str, arity: usize) -> Vec<Role> {
+        let mut visiting = HashSet::new();
+        (0..arity)
+            .map(|i| self.tycon_param_role(tycon, i, &mut visiting))
+            .collect()
+    }
+
     fn tycon_param_role(
         &self,
         tycon: &str,
         idx: usize,
         visiting: &mut HashSet<(String, usize)>,
     ) -> Role {
-        if let Some(roles) = self.tycon_roles.get(tycon) {
+        if let Some(roles) = self.env.tycon_roles.get(tycon) {
             if let Some(&r) = roles.get(idx) {
                 if r != Role::Infer {
                     return r;
@@ -4458,7 +4606,7 @@ impl Checker {
         role
     }
 
-    fn infer_tycon_param_role(
+    pub(super) fn infer_tycon_param_role(
         &self,
         tycon: &str,
         idx: usize,
@@ -4589,6 +4737,11 @@ impl Checker {
         let (head, args) = t.split_apps();
         let Ty::Con(name) = head else { return None };
         let con = self.env.tycons.get(name)?.cons.first()?;
+        if let Some(vis) = &self.visible_cons {
+            if !vis.contains(con) {
+                return None;
+            }
+        }
         let d = self.env.datacons.get(con)?;
         if !d.newtype || !d.scheme.preds.is_empty() {
             return None;
@@ -4982,7 +5135,11 @@ impl Checker {
     /// Checks representational equality (`Coercible a b`) honouring role annotations,
     /// inferred datatype roles, newtype unwrapping, and given `Coercible`/equality constraints
     /// (including quantified constraints and superclasses of given class constraints).
-    fn check_coercible(&self, a: &Ty, b: &Ty) -> CoerceResult {
+    pub(super) fn has_open_coercible_given(&self) -> bool {
+        self.collect_given_coercible_pairs(true).1 || self.collect_given_quant_coercible_rules().1
+    }
+
+    pub(super) fn check_coercible(&self, a: &Ty, b: &Ty) -> CoerceResult {
         let (given_pairs, has_open_given) = self.collect_given_coercible_pairs(true);
         let (quant_rules, has_open_quant) = self.collect_given_quant_coercible_rules();
         self.check_coercible_rec(
@@ -5774,7 +5931,7 @@ fn ty_replace(t: &Ty, from: &Ty, to: &Ty) -> Ty {
     }
 }
 
-enum CoerceResult {
+pub(super) enum CoerceResult {
     Solved,
     Defer,
     Fail(String),
@@ -6280,8 +6437,8 @@ mod application_contraction_tests {
     #[test]
     fn improve_quantified_resolves_nominal_coercible_partner_through_abstract_newtype() {
         let mut tc = Checker::new();
-        tc.tycon_roles.insert("M.HashMap".into(), vec![Role::Nominal, Role::Representational]);
-        tc.tycon_roles.insert("M.AbsParser".into(), vec![Role::Representational]);
+        tc.env.tycon_roles.insert("M.HashMap".into(), vec![Role::Nominal, Role::Representational]);
+        tc.env.tycon_roles.insert("M.AbsParser".into(), vec![Role::Representational]);
         tc.env.tycons.insert(
             "M.AbsParser".into(),
             super::super::env::TyConInfo {
@@ -6305,6 +6462,7 @@ mod application_contraction_tests {
                     visible: Vec::new(),
                     preds: vec![Pred { class: "M.Dummy".into(), args: vec![Ty::Gen(0)] }],
                     ty: Ty::fun(Ty::Gen(0), Ty::app(Ty::con("M.AbsParser"), Ty::Gen(0))),
+                    lifted_vars: Vec::new(),
                 },
                 fields: Vec::new(),
                 newtype: true,
@@ -6355,6 +6513,7 @@ mod application_contraction_tests {
                     visible: Vec::new(),
                     preds: Vec::new(),
                     ty: Ty::app(Ty::con("M.LoT"), lifted_type),
+                    lifted_vars: Vec::new(),
                 },
                 fields: Vec::new(),
                 newtype: false,
@@ -6381,6 +6540,7 @@ mod application_contraction_tests {
                             Ty::app(Ty::con("M.LoT"), Ty::fun(Ty::Gen(0), Ty::Gen(1))),
                         ),
                     ),
+                    lifted_vars: Vec::new(),
                 },
                 fields: Vec::new(),
                 newtype: false,
@@ -6483,6 +6643,7 @@ mod application_contraction_tests {
                             args: vec![Ty::Gen(0)],
                         }],
                         ty: Ty::Gen(1),
+                        lifted_vars: Vec::new(),
                     },
                 )],
                 defaults: Default::default(),

@@ -409,7 +409,7 @@ pub fn call(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
         return Some(r);
     }
     let r: RR = match name {
-        "realWorld#" => Ok(unit_value()),
+        "realWorld#" | "proxy#" | "void#" => Ok(unit_value()),
         // ----- Int# -----
         "+#" => int(rt, &args[0]).and_then(|a| Ok(Value::Int(a.wrapping_add(int(rt, &args[1])?)))),
         "-#" => int(rt, &args[0]).and_then(|a| Ok(Value::Int(a.wrapping_sub(int(rt, &args[1])?)))),
@@ -872,6 +872,14 @@ fn call_state(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
             copy_buf(&src, so, &dst, dof, n);
             Ok(unit_value())
         })(),
+        "setAddrRange#" if matches!(rt.force(&args[0]), Ok(Value::Int(_))) => (|| {
+            let dst = raw_ptr(rt, &args[0])?;
+            let n = int_arg(rt, &args[1])?.max(0) as usize;
+            let c = int_arg(rt, &args[2])? as u8;
+            // SAFETY: C memory sized by the caller for `n` bytes.
+            unsafe { std::ptr::write_bytes(dst, c, n) };
+            Ok(unit_value())
+        })(),
         "setAddrRange#" => (|| {
             let (dst, dof) = bytes_of(rt, &args[0])?;
             let n = int_arg(rt, &args[1])?.max(0) as usize;
@@ -1009,6 +1017,19 @@ fn call_state(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
             (Ok(x), Ok(y)) => Ok(b(x == y)),
             (Err(e), _) | (_, Err(e)) => Err(e),
         },
+        "makeStableName#" => {
+            let mut table = rt.stable_names.borrow_mut();
+            let sn_cell = if let Some((_, existing)) = table.iter().find(|(obj, _)| cells_ptr_eq(obj, &args[0])) {
+                existing.clone()
+            } else {
+                let id = table.len() as i64 + 1;
+                let cell = Rc::new(RefCell::new(Thunk::Done(Value::Int(id))));
+                table.push((args[0].clone(), cell.clone()));
+                cell
+            };
+            Ok(pair_cells_value(unit_cell(), sn_cell))
+        }
+        "stableNameToInt#" => int(rt, &args[0]).map(Value::Int),
 
         // ----- byte arrays and addresses: a pointer is a view of its array's buffer -----
         "mutableByteArrayContents#" | "byteArrayContents#" => match rt.force(&args[0]) {
@@ -1019,7 +1040,7 @@ fn call_state(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
         "nullAddr#" => Ok(Value::Addr(Rc::new(RefCell::new(Vec::new())), 0)),
         "addr2Int#" => match rt.force(&args[0]) {
             Ok(Value::Addr(b, o)) if b.borrow().is_empty() => Ok(Value::Int(o as i64)),
-            Ok(Value::Addr(b, o)) => Ok(Value::Int((Rc::as_ptr(&b) as usize).wrapping_add(o) as i64)),
+            Ok(Value::Addr(b, o)) => Ok(Value::Int((b.borrow().as_ptr() as usize).wrapping_add(o) as i64)),
             Ok(Value::Int(x)) => Ok(Value::Int(x)),
             Ok(_) => Err(RtError::Fail("internal: addr2Int# of a non-address".into())),
             Err(e) => Err(e),

@@ -274,6 +274,33 @@ pub fn derive_instances(checker: &mut Checker, dd: &DataDecl) -> TR<Vec<Decl>> {
                         msg: format!("Cannot derive stock instance for ‘{}’", name),
                     });
                 }
+                if dd.cons.is_empty()
+                    && !checker.empty_data_deriving
+                    && d.strategy != Some(Strategy::Anyclass)
+                    && d.via.is_none()
+                    && checker.module != "Builtin"
+                {
+                    return Err(super::TcError {
+                        loc: dd.loc,
+                        msg: format!(
+                            "Can't make a derived instance of ‘{} {}’: ‘{}’ has no data constructors; enable EmptyDataDeriving",
+                            name, dd.name, dd.name
+                        ),
+                    });
+                }
+                if name == "Lift"
+                    && !checker.derive_lift
+                    && d.strategy != Some(Strategy::Anyclass)
+                    && d.via.is_none()
+                {
+                    return Err(super::TcError {
+                        loc: dd.loc,
+                        msg: format!(
+                            "Can't make a derived instance of ‘Lift {}’: enable DeriveLift",
+                            dd.name
+                        ),
+                    });
+                }
                 let derived = match name.as_str() {
                     _ if d.strategy == Some(Strategy::Anyclass) => None,
                     "Eq" => Some(derive_eq(checker, dd)),

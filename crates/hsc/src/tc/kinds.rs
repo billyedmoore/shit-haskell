@@ -1115,7 +1115,15 @@ impl Checker {
                 Ok(Kind::Star)
             }
             Type::List(e, _) => {
-                self.expect_type(e, vars, kvars, local_cons, loc)?;
+                let k = self.kind_of(e, vars, kvars, local_cons, loc)?;
+                if !self.is_family_kind(&k) && self.kinds.unify(&k, &Kind::Star).is_err() {
+                    let shown = show(&self.kinds.zonk(&k));
+                    let head = type_head_name(e);
+                    return self.kind_err(
+                        loc,
+                        format!("Expected a lifted type ‘Type’, but ‘{head}’ has kind ‘{shown}’"),
+                    );
+                }
                 Ok(Kind::Star)
             }
             Type::Tuple(ts, _) => {
@@ -1990,10 +1998,37 @@ impl Checker {
                                 Ok(ka) => {
                                     fk = self.kinds.instantiate_forall(&fk);
                                     let rest = self.kinds.fresh();
-                                    let _ = self.kinds.unify(&fk, &arr(ka, rest.clone()));
+                                    let fk_before = self.kinds.prune(&fk);
+                                    let ka_before = self.kinds.prune(&ka);
+                                    if !self.is_family_kind(&fk_before) && !self.is_family_kind(&ka_before) {
+                                        if self.kinds.unify(&fk, &arr(ka.clone(), rest.clone())).is_err() {
+                                            let msg = match self.kinds.prune(&fk_before) {
+                                                Kind::Arr(want_arg, _) => format!(
+                                                    "Expected kind ‘{}’, but ‘{}’ has kind ‘{}’",
+                                                    show(&self.kinds.zonk(&want_arg)),
+                                                    type_head_name(arg),
+                                                    show(&self.kinds.zonk(&ka)),
+                                                ),
+                                                _ => format!(
+                                                    "Kind mismatch in data family instance for ‘{}’: ‘{}’ has kind ‘{}’, cannot apply to ‘{}’ of kind ‘{}’",
+                                                    fam.name,
+                                                    fam.name,
+                                                    show(&self.kinds.zonk(&fk_before)),
+                                                    type_head_name(arg),
+                                                    show(&self.kinds.zonk(&ka)),
+                                                ),
+                                            };
+                                            self.record_error(TcError { loc: arg.loc(), msg });
+                                            args_ok = false;
+                                            break;
+                                        }
+                                    } else {
+                                        let _ = self.kinds.unify(&fk, &arr(ka, rest.clone()));
+                                    }
                                     fk = rest;
                                 }
-                                Err(_) => {
+                                Err(err) => {
+                                    self.record_error(err);
                                     args_ok = false;
                                     break;
                                 }
@@ -2001,7 +2036,25 @@ impl Checker {
                         }
                         if args_ok {
                             if let Ok(krhs) = self.kind_of(&eq.rhs, &mut pd.vars, &mut pd.kvars, &local_cons, eq.loc) {
-                                let _ = self.kinds.unify(&krhs, &fk);
+                                let lhs = self.kinds.instantiate_forall(&krhs);
+                                let rhs = self.kinds.instantiate_forall(&fk);
+                                if pd.dd.kind_sig.is_some()
+                                    && !self.is_family_kind(&lhs)
+                                    && !self.is_family_kind(&rhs)
+                                    && self.kinds.unify(&lhs, &rhs).is_err()
+                                {
+                                    self.record_error(TcError {
+                                        loc: eq.loc,
+                                        msg: format!(
+                                            "Kind mismatch in data family instance for ‘{}’: expected ‘{}’, got ‘{}’",
+                                            fam.name,
+                                            show(&self.kinds.zonk(&rhs)),
+                                            show(&self.kinds.zonk(&lhs)),
+                                        ),
+                                    });
+                                } else {
+                                    let _ = self.kinds.unify(&lhs, &rhs);
+                                }
                             }
                         }
                     }
@@ -2041,9 +2094,9 @@ impl Checker {
                     for tv in &pd.dd.tyvars {
                         h98_vars.entry(tv.name.clone()).or_insert_with(|| self.kinds.fresh());
                     }
-                    self.check_data_fields(pd.dd, &mut h98_vars, &mut pd.kvars, &local_cons)
+                    self.check_data_fields(pd.dd, &mut h98_vars, &mut pd.kvars, &local_cons, true)
                 } else {
-                    self.check_data_fields(pd.dd, &mut pd.vars, &mut pd.kvars, &local_cons)
+                    self.check_data_fields(pd.dd, &mut pd.vars, &mut pd.kvars, &local_cons, false)
                 };
                 if let Err(err) = res {
                     self.record_error(err);
@@ -2122,6 +2175,107 @@ impl Checker {
             }
         }
 
+        // Pass 3.5: open & associated type family instance equations must match their family's kind.
+        // (Data family instances were already checked via `data_rep_eqs` in Pass 2.)
+        let open_insts: Vec<(&QName, &TypeEquation, Option<&InstDecl>)> = decls
+            .iter()
+            .flat_map(|d| match d {
+                Decl::TypeInstance { name, equation, .. } => vec![(name, equation, None)],
+                Decl::Instance(id) => id
+                    .decls
+                    .iter()
+                    .filter_map(|sub| match sub {
+                        Decl::TypeInstance { name, equation, .. } => Some((name, equation, Some(id))),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+        for (fam, eq, opt_inst) in open_insts {
+            if data_rep_head(&eq.rhs, &self.module).is_some() {
+                continue;
+            }
+            let fam_full = global_tycon_name(fam);
+            let Some(base_kind) = self.kinds.tycons.get(&fam_full).cloned() else {
+                continue;
+            };
+            let mut evars: TyVars = HashMap::new();
+            let mut ekvars: TyVars = HashMap::new();
+            if let Some(id) = opt_inst {
+                for tv in &id.binders {
+                    if let Some(tk) = &tv.kind {
+                        let ak = self.kind_from_type_in_scope(tk, &mut ekvars);
+                        evars.insert(tv.name.clone(), ak);
+                    }
+                }
+            }
+            let mut fk = self.kinds.instantiate(&base_kind, &mut Vec::new());
+            let mut args_ok = true;
+            for arg in &eq.args {
+                match self.kind_of(arg, &mut evars, &mut ekvars, &local_cons, eq.loc) {
+                    Ok(ka) => {
+                        fk = self.kinds.instantiate_forall(&fk);
+                        let rest = self.kinds.fresh();
+                        let fk_before = self.kinds.prune(&fk);
+                        let ka_before = self.kinds.prune(&ka);
+                        if !self.is_family_kind(&fk_before) && !self.is_family_kind(&ka_before) {
+                            if self.kinds.unify(&fk, &arr(ka.clone(), rest.clone())).is_err() {
+                                let msg = match self.kinds.prune(&fk_before) {
+                                    Kind::Arr(want_arg, _) => format!(
+                                        "Expected kind ‘{}’, but ‘{}’ has kind ‘{}’",
+                                        show(&self.kinds.zonk(&want_arg)),
+                                        type_head_name(arg),
+                                        show(&self.kinds.zonk(&ka)),
+                                    ),
+                                    _ => format!(
+                                        "Kind mismatch in type family instance for ‘{}’: expected ‘{} -> _’, got ‘{}’",
+                                        fam.name,
+                                        show(&self.kinds.zonk(&ka)),
+                                        show(&self.kinds.zonk(&fk_before)),
+                                    ),
+                                };
+                                self.record_error(TcError { loc: arg.loc(), msg });
+                                args_ok = false;
+                                break;
+                            }
+                        } else {
+                            let _ = self.kinds.unify(&fk, &arr(ka, rest.clone()));
+                        }
+                        fk = rest;
+                    }
+                    Err(err) => {
+                        self.record_error(err);
+                        args_ok = false;
+                        break;
+                    }
+                }
+            }
+            if args_ok {
+                match self.kind_of(&eq.rhs, &mut evars, &mut ekvars, &local_cons, eq.loc) {
+                    Ok(krhs) => {
+                        let lhs = self.kinds.instantiate_forall(&krhs);
+                        let rhs = self.kinds.instantiate_forall(&fk);
+                        if !self.is_family_kind(&lhs)
+                            && !self.is_family_kind(&rhs)
+                            && self.kinds.unify(&lhs, &rhs).is_err()
+                        {
+                            self.record_error(TcError {
+                                loc: eq.loc,
+                                msg: format!(
+                                    "Kind mismatch in type family instance for ‘{}’: expected ‘{}’, got ‘{}’",
+                                    fam.name,
+                                    show(&self.kinds.zonk(&rhs)),
+                                    show(&self.kinds.zonk(&lhs)),
+                                ),
+                            });
+                        }
+                    }
+                    Err(err) => self.record_error(err),
+                }
+            }
+        }
+
         // Pass 4: top-level value signatures must have a type kind (`Type` or `TYPE r`).
         for d in decls {
             if let Decl::Sig { names, ty, loc } = d {
@@ -2136,7 +2290,14 @@ impl Checker {
         Ok(())
     }
 
-    fn check_data_fields(&mut self, dd: &DataDecl, vars: &mut TyVars, kvars: &mut TyVars, local_cons: &LocalCons<'_>) -> TR<()> {
+    fn check_data_fields(
+        &mut self,
+        dd: &DataDecl,
+        vars: &mut TyVars,
+        kvars: &mut TyVars,
+        local_cons: &LocalCons<'_>,
+        has_sig: bool,
+    ) -> TR<()> {
         for c in &dd.cons {
             // GADT constructors bind their own type variables independently of the data header.
             let mut cvars = if c.gadt_result.is_some() { HashMap::new() } else { vars.clone() };
@@ -2189,6 +2350,58 @@ impl Checker {
             }
             if let Some(r) = &c.gadt_result {
                 self.expect_type(r, &mut cvars, &mut ckvars, local_cons, c.loc)?;
+            }
+            if dd.newtype && !dd.type_data && (has_sig || dd.kind_sig.is_some()) {
+                let single_field = match &c.fields {
+                    ConFields::Positional(fs) if fs.len() == 1 => Some(&fs[0].ty),
+                    ConFields::Record(groups) if groups.len() == 1 && groups[0].0.len() == 1 => Some(&groups[0].1.ty),
+                    _ => None,
+                };
+                if let Some(f_ty) = single_field {
+                    let fk = self.kind_of(f_ty, &mut cvars, &mut ckvars, local_cons, c.loc)?;
+                    let res_k = if let Some(r) = &c.gadt_result {
+                        Some(self.kind_of(r, &mut cvars, &mut ckvars, local_cons, c.loc)?)
+                    } else {
+                        let full = format!("{}.{}", self.module, dd.name);
+                        self.kinds.tycons.get(&full).cloned().and_then(|mut dk| {
+                            dk = self.kinds.instantiate(&dk, &mut Vec::new());
+                            for _ in 0..dd.tyvars.len() {
+                                dk = self.kinds.instantiate_forall(&dk);
+                                match dk {
+                                    Kind::Arr(_, r) => dk = (*r).clone(),
+                                    _ => return None,
+                                }
+                            }
+                            Some(self.kinds.instantiate_forall(&dk))
+                        })
+                    };
+                    if let Some(res_k) = res_k {
+                        let is_erased_unboxed_tuple =
+                            (matches!(f_ty, Type::Tuple(..))
+                                || matches!(f_ty, Type::Con(q, _) if q.name == "()"))
+                                && matches!(
+                                    self.kinds.zonk(&res_k),
+                                    Kind::App(ref f, ref r)
+                                        if matches!(f.as_ref(), Kind::Con(c) if c == "GHC.Prim.TYPE" || c == "GHC.Types.TYPE")
+                                            && matches!(r.as_ref(), Kind::App(rf, _) if matches!(rf.as_ref(), Kind::Con(rc) if rc.ends_with("TupleRep")))
+                                );
+                        if !is_erased_unboxed_tuple
+                            && !self.is_family_kind(&fk)
+                            && !self.is_family_kind(&res_k)
+                            && self.kinds.unify(&fk, &res_k).is_err()
+                        {
+                            return self.kind_err(
+                                c.loc,
+                                format!(
+                                    "Expected a type of kind ‘{}’, but ‘{}’ has kind ‘{}’",
+                                    show(&self.kinds.zonk(&res_k)),
+                                    type_head_name(f_ty),
+                                    show(&self.kinds.zonk(&fk)),
+                                ),
+                            );
+                        }
+                    }
+                }
             }
         }
         Ok(())

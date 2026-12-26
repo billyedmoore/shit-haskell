@@ -1,1 +1,1 @@
--package text -package process -package template-haskell
+-package text -package process -package template-haskell -package directory -package unix

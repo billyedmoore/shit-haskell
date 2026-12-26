@@ -70,6 +70,12 @@ pub struct Module {
     pub has_rules: bool,
     /// Its top-level `{-# INLINE #-}` and `{-# NOINLINE #-}` pragmas (optimisations too).
     pub inlines: Vec<InlinePragma>,
+    /// Data constructors (`Mod.Con`) in scope in this module (populated by the renamer);
+    /// used by `Coercible` to enforce abstract newtype visibility.
+    pub visible_cons: Option<std::collections::HashSet<String>>,
+    /// Top-level `{-# DEPRECATED names "msg" #-}` pragmas: `(namespace_filter, name)` pairs and message.
+    /// `namespace_filter` is `Some(true)` for `data`, `Some(false)` for `type`, `None` for both.
+    pub deprecations: Vec<(Vec<(Option<bool>, String)>, String, Loc)>,
 }
 
 /// `{-# INLINE [activation] name #-}` (`inline`), or `NOINLINE` (not `inline`).
@@ -434,6 +440,8 @@ pub enum Expr {
     AsPat(String, Box<Expr>, Loc),
     LazyPat(Box<Expr>, Loc),
     BangPat(Box<Expr>, Loc),
+    /// An or-pattern `(p1; p2; ...)`; only meaningful where a pattern is expected.
+    OrPat(Vec<Expr>, Loc),
     /// A Template Haskell quotation: 'e' `[| e |]`, 'T' `[|| e ||]` (with their expressions),
     /// 'd' `[d| .. |]`, 't' `[t| .. |]`, 'p' `[p| .. |]`.
     Quote(char, Option<Box<Expr>>, Loc),
@@ -449,6 +457,8 @@ pub enum Expr {
     Splice(bool, Box<Expr>, Loc),
     /// QualifiedDo: `M.do { ... }` or `M.mdo { ... }`.
     QDo(String, Vec<Stmt>, Loc),
+    /// ExplicitNamespaces / RequiredTypeArguments: `(type T)` in expression position.
+    EmbType(Type, Loc),
 }
 
 impl Expr {
@@ -469,6 +479,7 @@ impl Expr {
             | Expr::LamCase(_, l)
             | Expr::Do(_, l)
             | Expr::QDo(_, _, l)
+            | Expr::EmbType(_, l)
             | Expr::Tuple(_, l)
             | Expr::List(_, l)
             | Expr::ListComp(_, _, l)
@@ -480,6 +491,7 @@ impl Expr {
             | Expr::AsPat(_, _, l)
             | Expr::LazyPat(_, l)
             | Expr::BangPat(_, l)
+            | Expr::OrPat(_, l)
             | Expr::Quote(_, _, l)
             | Expr::QuoteType(_, l)
             | Expr::QuotePat(_, l)
@@ -519,6 +531,8 @@ pub enum Pat {
     Bang(Box<Pat>, Loc),
     Sig(Box<Pat>, Type, Loc),
     View(Box<Expr>, Box<Pat>, Loc),
+    /// Or-pattern `(p1; p2; ...)`.
+    Or(Vec<Pat>, Loc),
     /// Infix constructor patterns such as `x : xs`, resolved by fixity.
     OpChain(Vec<PatOpItem>, Loc),
     /// Template Haskell pattern splice `$(e)` or `$x` (and pattern quasi-quotations).
@@ -526,6 +540,12 @@ pub enum Pat {
     /// An invisible type binder `@a` / `@(a :: k)` / `@_` (TypeAbstractions) or
     /// type argument `@T` in a constructor pattern (TypeApplications).
     TyArg(Type, Loc),
+    /// ExplicitNamespaces / RequiredTypeArguments: `(type t)` visible type binder in a pattern.
+    EmbType(Type, Loc),
+    /// An expanded pattern synonym, retaining its renamed name and whether all argument
+    /// patterns passed to it were syntactically irrefutable (for COMPLETE pragmas and
+    /// required constraint checking).
+    PatSyn(QName, Box<Pat>, bool, Loc),
 }
 
 #[derive(Clone, Debug, PartialEq)]

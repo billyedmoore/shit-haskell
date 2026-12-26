@@ -7,7 +7,9 @@ import Control.Concurrent (forkIO)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import qualified Data.Text as T
 import Language.Haskell.TH.Syntax (lift, runIO)
+import System.Directory (removeFile)
 import System.IO
+import System.Posix.Process (getProcessID)
 import System.Process (readProcess)
 
 main :: IO ()
@@ -19,12 +21,15 @@ main = do
     takeMVar v) >>= lift)
   print $(lift (T.length (T.pack "h\233llo w\246rld"), T.unpack (T.take 3 (T.drop 2 (T.pack "abcdefg")))))
   print $(runIO (do
-    let path = "/tmp/hsc-th-splice-foreign-calls.txt"
+    pid <- getProcessID
+    let path = "/tmp/hsc-th-splice-foreign-calls-" ++ show pid ++ ".txt"
     writeFile path "0123456789"
-    withFile path ReadMode (\h -> do
+    res <- withFile path ReadMode (\h -> do
       hSeek h AbsoluteSeek 3
       hSeek h RelativeSeek 2
       c <- hGetChar h
       p <- hTell h
-      pure (c, p))) >>= lift)
+      pure (c, p))
+    removeFile path
+    pure res) >>= lift)
   putStr $(runIO (readProcess "echo" ["hi"] "") >>= lift)

@@ -377,7 +377,7 @@ fn ccall_direct_arg_sig(p: &str) -> Option<&str> {
         return None;
     }
     let (sig, _, sym) = crate::ccall::parse(p)?;
-    if sym == "dynamic" || sym == "wrapper" || sym.starts_with('&') {
+    if sym == "dynamic" || sym == "wrapper" || sym.starts_with("wrapper:") || sym.starts_with('&') {
         return None;
     }
     Some(sig)

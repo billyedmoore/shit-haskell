@@ -42,6 +42,7 @@ data VECTOR
 foreign import prim "realWorld#" realWorld# :: State# RealWorld
 foreign import prim "nullAddr#" nullAddr# :: Addr#
 foreign import prim "proxy#" proxy# :: Proxy# a
+foreign import prim "void#" void# :: (# #)
 foreign import prim "seq" seq :: a -> b -> b
 foreign import prim "unsafeCoerce" coerce :: a -> b
 foreign import prim "indexCharArray#" indexCharArray# :: ByteArray# -> Int# -> Char#

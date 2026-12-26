@@ -139,6 +139,14 @@ fn call_named(rt: &Runtime, name: &str, args: &[Cell]) -> RR {
                 crate::ccall::is_interruptible(name),
             );
         }
+        if let Some(cb_io) = crate::ccall::parse_wrapper(sym) {
+            return super::ffi::make_wrapper(rt, sig, ret, cb_io, &args[0]);
+        }
+        if sym == "freeHaskellFunctionPtr" {
+            if let Some(r) = super::ffi::call(rt, sym, args) {
+                return r;
+            }
+        }
         // A safe call of a C function goes to C (other threads run meanwhile).
         if crate::ccall::is_safe(name) {
             if let Some(f) = crate::ccall::resolve(name) {
@@ -720,30 +728,6 @@ fn call_named(rt: &Runtime, name: &str, args: &[Cell]) -> RR {
         },
         // Conversions between the sized integer types and Int#/Word# (GHC.Prim). Each sized
         // value is held as an Int, narrowed to its width where the conversion narrows.
-        "indexCharOffAddr#" | "indexWideCharOffAddr#" | "indexWord8OffAddr#" | "indexInt8OffAddr#"
-        | "indexIntOffAddr#" | "indexWordOffAddr#" => {
-            let (bytes, off) = match rt.force(&args[0])? {
-                Value::Addr(b, o) => (b, o),
-                _ => return Err(RtError::Fail("internal: indexing a non-address".into())),
-            };
-            let bytes = bytes.borrow();
-            let i = int(rt, &args[1])?;
-            let at = |k: usize| bytes.get(k).copied().unwrap_or(0) as i64;
-            let base = off as i64 + i;
-            match name {
-                "indexCharOffAddr#" | "indexWideCharOffAddr#" => Ok(Value::Char(at(base as usize) as u32)),
-                "indexWord8OffAddr#" => int_v(at(base as usize)),
-                "indexInt8OffAddr#" => int_v(at(base as usize) as u8 as i8 as i64),
-                _ => {
-                    let start = base as usize;
-                    let mut v: u64 = 0;
-                    for k in (0..8).rev() {
-                        v = (v << 8) | (bytes.get(start + k).copied().unwrap_or(0) as u64);
-                    }
-                    int_v(v as i64)
-                }
-            }
-        }
         "unsafeFreezeByteArray#" | "unsafeThawByteArray#" => Ok(io_result(rt.force(&args[0])?)),
         "sizeofByteArray#" | "sizeofMutableByteArray#" => match rt.force(&args[0])? {
             Value::Bytes(b) => int_v(b.data.borrow().len() as i64),
@@ -826,13 +810,26 @@ fn call_named(rt: &Runtime, name: &str, args: &[Cell]) -> RR {
         },
         "minusAddr#" => match (rt.force(&args[0])?, rt.force(&args[1])?) {
             (Value::Addr(a, x), Value::Addr(b, y)) if Rc::ptr_eq(&a, &b) => int_v(x as i64 - y as i64),
-            (Value::Addr(a, x), Value::Addr(b, y)) if a.borrow().is_empty() && b.borrow().is_empty() => {
-                int_v((x as i64).wrapping_sub(y as i64))
+            (va, vb) => {
+                let to_raw = |v: &Value| -> Option<i64> {
+                    match v {
+                        Value::Addr(b, o) => {
+                            let vec = b.borrow();
+                            if vec.is_empty() {
+                                Some(*o as i64)
+                            } else {
+                                Some((vec.as_ptr() as usize).wrapping_add(*o) as i64)
+                            }
+                        }
+                        Value::Int(x) => Some(*x),
+                        _ => None,
+                    }
+                };
+                match (to_raw(&va), to_raw(&vb)) {
+                    (Some(x), Some(y)) => int_v(x.wrapping_sub(y)),
+                    _ => Err(RtError::Fail("internal: minusAddr# of non-addresses".into())),
+                }
             }
-            (Value::Addr(a, x), Value::Int(y)) if a.borrow().is_empty() => int_v((x as i64).wrapping_sub(y)),
-            (Value::Int(x), Value::Addr(b, y)) if b.borrow().is_empty() => int_v(x.wrapping_sub(y as i64)),
-            (Value::Int(x), Value::Int(y)) => int_v(x.wrapping_sub(y)),
-            _ => Err(RtError::Fail("internal: minusAddr# of non-addresses".into())),
         },
         // Addresses compare within a buffer by offset, different buffers by their place, and raw
         // machine addresses (and the null address, however it was made) by value.
@@ -843,8 +840,8 @@ fn call_named(rt: &Runtime, name: &str, args: &[Cell]) -> RR {
                 (Value::Addr(ab, ao), Value::Addr(bb, bo))
                     if !ab.borrow().is_empty() && !bb.borrow().is_empty() =>
                 {
-                    let a = (Rc::as_ptr(ab) as usize, *ao as i64);
-                    let b = (Rc::as_ptr(bb) as usize, *bo as i64);
+                    let a = (ab.borrow().as_ptr() as usize, *ao as i64);
+                    let b = (bb.borrow().as_ptr() as usize, *bo as i64);
                     match name {
                         "eqAddr#" => a == b,
                         "neAddr#" => a != b,
@@ -857,8 +854,14 @@ fn call_named(rt: &Runtime, name: &str, args: &[Cell]) -> RR {
                 _ => {
                     let to_u64 = |v: &Value| -> u64 {
                         match v {
-                            Value::Addr(b, o) if b.borrow().is_empty() => *o as u64,
-                            Value::Addr(b, o) => (Rc::as_ptr(b) as usize).wrapping_add(*o) as u64,
+                            Value::Addr(b, o) => {
+                                let vec = b.borrow();
+                                if vec.is_empty() {
+                                    *o as u64
+                                } else {
+                                    (vec.as_ptr() as usize).wrapping_add(*o) as u64
+                                }
+                            }
                             Value::Int(x) => *x as u64,
                             _ => u64::MAX,
                         }

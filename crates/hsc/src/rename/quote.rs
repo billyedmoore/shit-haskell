@@ -264,8 +264,16 @@ impl Q<'_, '_> {
             Lit::Char(c) => wrap("charL", Expr::Lit(Lit::Char(*c), self.loc)),
             Lit::Str(s) => wrap("stringL", self.str(s)),
             Lit::Prim(p) => match p {
-                PrimLit::Int(n) => wrap("intPrimL", Expr::Lit(Lit::Int(n.clone()), self.loc)),
-                PrimLit::Word(n) => wrap("wordPrimL", Expr::Lit(Lit::Int(n.clone()), self.loc)),
+                PrimLit::Int(n)
+                | PrimLit::Int8(n)
+                | PrimLit::Int16(n)
+                | PrimLit::Int32(n)
+                | PrimLit::Int64(n) => wrap("intPrimL", Expr::Lit(Lit::Int(n.clone()), self.loc)),
+                PrimLit::Word(n)
+                | PrimLit::Word8(n)
+                | PrimLit::Word16(n)
+                | PrimLit::Word32(n)
+                | PrimLit::Word64(n) => wrap("wordPrimL", Expr::Lit(Lit::Int(n.clone()), self.loc)),
                 PrimLit::Float(s) => wrap("floatPrimL", Expr::Lit(Lit::Frac(s.clone()), self.loc)),
                 PrimLit::Double(s) => wrap("doublePrimL", Expr::Lit(Lit::Frac(s.clone()), self.loc)),
                 PrimLit::Char(c) => wrap("charPrimL", Expr::Lit(Lit::Char(*c), self.loc)),
@@ -668,6 +676,7 @@ impl Q<'_, '_> {
             Pat::Bang(x, _) => app(self.lib("bangP"), self.pat(x)?),
             Pat::Sig(x, t, _) => app(app(self.lib("sigP"), self.pat(x)?), self.ty(t)?),
             Pat::View(e, x, _) => app(app(self.lib("viewP"), self.exp(e)?), self.pat(x)?),
+            Pat::PatSyn(_, x, _, _) => self.pat(x)?,
             Pat::Splice(e, _) => (**e).clone(),
             _ => return self.err("this pattern"),
         })
@@ -898,7 +907,9 @@ fn pat_binders(p: &Pat, out: &mut Vec<String>) {
             out.push(v.clone());
             pat_binders(x, out);
         }
-        Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) => ps.iter().for_each(|x| pat_binders(x, out)),
+        Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Or(ps, _) => {
+            ps.iter().for_each(|x| pat_binders(x, out))
+        }
         Pat::Rec { fields, .. } => {
             for (f, p) in fields {
                 match p {
@@ -907,7 +918,7 @@ fn pat_binders(p: &Pat, out: &mut Vec<String>) {
                 }
             }
         }
-        Pat::Lazy(x, _) | Pat::Bang(x, _) | Pat::Sig(x, _, _) | Pat::View(_, x, _) => pat_binders(x, out),
+        Pat::Lazy(x, _) | Pat::Bang(x, _) | Pat::Sig(x, _, _) | Pat::View(_, x, _) | Pat::PatSyn(_, x, _, _) => pat_binders(x, out),
         _ => {}
     }
 }

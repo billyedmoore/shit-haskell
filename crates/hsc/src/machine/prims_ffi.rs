@@ -326,6 +326,30 @@ pub fn generic_dynamic(m: &mut Machine, sig: &str, ret: char, safe: bool, interr
     generic_call_at(m, f, rest_sig, 1, ret, safe, interruptible)
 }
 
+/// A `foreign import ccall "wrapper"` allocator: roots argument 0 in the stable pointer table
+/// and returns a freshly allocated executable C trampoline pointer.
+pub fn make_wrapper(m: &mut Machine, sig: &str, ret: char, io: bool) -> Option<Word> {
+    super::entry::HAS_FOREIGN_EXPORTS.store(true, std::sync::atomic::Ordering::Relaxed);
+    let v = m.args[0];
+    let stable_idx = if super::smp::is_active() {
+        super::smp::make_stable_ptr(v)
+    } else {
+        if m.stable.is_empty() {
+            m.stable.push(0);
+        }
+        m.stable.push(v);
+        m.stable.len() - 1
+    };
+    match crate::ccall::alloc_wrapper(stable_idx, sig, ret, io) {
+        Ok(addr) => Some(address_value(m, addr)),
+        Err(msg) => {
+            m.exc = m.error_value(&msg);
+            m.prim_failed = true;
+            None
+        }
+    }
+}
+
 /// The C value of an evaluated Haskell value of C class `class` (see `crate::ccall`): its bits, a
 /// `double`'s for d and f. None when evaluating a field raised.
 pub(super) fn c_word(m: &mut Machine, v: Word, class: char) -> Option<u64> {
@@ -844,6 +868,24 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
                     super::smp::free_stable_ptr(i);
                 } else if let Some(s) = m.stable.get_mut(i) {
                     *s = 0;
+                }
+            }
+            ret_unit(m)
+        }
+        "freeHaskellFunctionPtr" => {
+            let v = force_arg(m, 0)?;
+            let v = unbox(m, v)?;
+            let ptr = match heap::kind_of(m.heap_get(v, 0)) {
+                kind::ADDR => raw(m.heap_get(v, 1), m.heap_get(v, 2) as i64) as u64,
+                _ => m.heap_get(v, 1),
+            };
+            if let Some(i) = crate::ccall::free_wrapper(ptr) {
+                if i != 0 {
+                    if super::smp::is_active() {
+                        super::smp::free_stable_ptr(i);
+                    } else if let Some(s) = m.stable.get_mut(i) {
+                        *s = 0;
+                    }
                 }
             }
             ret_unit(m)

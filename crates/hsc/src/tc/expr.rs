@@ -73,12 +73,19 @@ impl Checker {
         let mut all_preds = Vec::new();
         let mut peeled = false;
         let mut recorded_skols = Vec::new();
+        let mut local_skols: Vec<(u32, String)> = Vec::new();
         let mut peeled_skols: Vec<Ty> = outer_ty_skols.to_vec();
+        let meta_mark = self.metas.subst.len();
         loop {
             match cur {
                 Ty::Forall(ids, preds, body) => {
                     peeled = true;
                     let sk = self.metas.skolemise_bound(&ids);
+                    for s in &sk {
+                        if let Ty::Skol(id, name) = s {
+                            local_skols.push((*id, name.clone()));
+                        }
+                    }
                     peeled_skols.extend(sk.iter().cloned());
                     for p in &preds {
                         let ps = super::types::subst_bound_pred(p, &ids, &sk);
@@ -102,7 +109,25 @@ impl Checker {
             }
         }
         if peeled {
-            let res = self.check_qual_arg(e, &all_preds, &cur, &peeled_skols);
+            let subst_log_mark = self.metas.subst_log.len();
+            if !local_skols.is_empty() {
+                self.metas.subst_log_depth += 1;
+            }
+            let res = self.check_qual_arg(
+                e,
+                &all_preds,
+                &cur,
+                &peeled_skols,
+                &local_skols,
+                meta_mark,
+                subst_log_mark,
+            );
+            if !local_skols.is_empty() {
+                self.metas.subst_log_depth = self.metas.subst_log_depth.saturating_sub(1);
+                if self.metas.subst_log_depth == 0 {
+                    self.metas.subst_log.clear();
+                }
+            }
             for id in &recorded_skols {
                 self.skol_kind_tys.remove(id);
                 if res.is_err() {
@@ -170,6 +195,26 @@ impl Checker {
                 res
             }
             Expr::App(..) => Ok(self.infer_spine(e, Some(ty))?.0),
+            Expr::List(elems, loc) if self.impredicative_types && !self.overloaded_lists => {
+                let zt = self.metas.zonk(ty);
+                if let Ty::App(head, elem_ty) = zt.strip_kind_sig() {
+                    if matches!(head.strip_kind_sig(), Ty::Con(c) if c == super::types::LIST) {
+                        self.loc = *loc;
+                        let mut cores = Vec::with_capacity(elems.len());
+                        for el in elems {
+                            cores.push(self.check(el, elem_ty)?);
+                        }
+                        let mut core = Core::Con("Builtin.[]".into(), vec![]);
+                        for c in cores.into_iter().rev() {
+                            core = Core::Con("Builtin.:".into(), vec![c, core]);
+                        }
+                        return Ok(core);
+                    }
+                }
+                let (core, inferred) = self.infer(e)?;
+                self.unify_at(&inferred, ty)?;
+                Ok(core)
+            }
             Expr::LeftSection(arg, op, loc) => Ok(self.infer_left_section(arg, op, *loc, Some(ty))?.0),
             Expr::RightSection(op, arg, loc) => Ok(self.infer_right_section(op, arg, *loc, Some(ty))?.0),
             // A record construction against its expected type: the result type is known before
@@ -384,6 +429,62 @@ impl Checker {
         false
     }
 
+    /// Checks that none of the freshly skolemised higher-rank `local_skols` escaped into any
+    /// meta-variable allocated before `meta_mark` (recorded in `subst_log[subst_log_mark..]`).
+    /// Must be called while local `skol_binds` are still active so equality givens (e.g. `s ~ Int`)
+    /// or reducing type families that eliminate `s` are resolved and written back.
+    fn check_rankn_skol_escape(
+        &mut self,
+        local_skols: &[(u32, String)],
+        meta_mark: usize,
+        subst_log_mark: usize,
+    ) -> TR<()> {
+        if local_skols.is_empty() {
+            return Ok(());
+        }
+        let local_ids: Vec<u32> = local_skols.iter().map(|(id, _)| *id).collect();
+        let log_start = subst_log_mark.min(self.metas.subst_log.len());
+        let mut written: Vec<u32> = self.metas.subst_log[log_start..]
+            .iter()
+            .copied()
+            .filter(|&m| (m as usize) < meta_mark)
+            .collect();
+        written.sort_unstable();
+        written.dedup();
+        for m in written {
+            if self.flex_kinds.contains(&m) || self.metas.subst[m as usize].is_none() {
+                continue;
+            }
+            let mut z = self.metas.zonk_local_skols(&Ty::Meta(m), &local_ids);
+            if super::types::Metas::find_skol_in_raw(&z, &local_ids).is_some()
+                && self.mentions_family(&z)
+            {
+                let z_norm = self.normalize(&z);
+                if super::types::Metas::find_skol_in_raw(&z_norm, &local_ids).is_none() {
+                    z = z_norm;
+                }
+            }
+            if let Some(sk_id) = super::types::Metas::find_skol_in_raw(&z, &local_ids) {
+                let name = local_skols
+                    .iter()
+                    .find(|(id, _)| *id == sk_id)
+                    .map(|(_, n)| n.as_str())
+                    .unwrap_or("s");
+                let actual = self.show(&z);
+                return Err(super::TcError {
+                    loc: self.loc,
+                    msg: format!(
+                        "Couldn't match expected type with actual type ‘{actual}’\n  because type variable ‘{name}’ would escape its scope\n  ‘{name}’ is a rigid type variable bound by a higher-rank type"
+                    ),
+                });
+            }
+            if self.metas.find_skol_in_metas_only(&Ty::Meta(m), &local_ids).is_some() {
+                self.metas.set_subst(m, Some(z));
+            }
+        }
+        Ok(())
+    }
+
     /// Deep subsumption (Haskell2010 / `DeepSubsumption`): eta-expands functions when either
     /// side has higher-rank polymorphism or constraints, instantiating/skolemising as needed.
     fn subsume(&mut self, core: Core, actual: &Ty, expected: &Ty) -> TR<Core> {
@@ -392,10 +493,17 @@ impl Checker {
             let mut cur = exp;
             let mut all_preds = Vec::new();
             let mut recorded_skols = Vec::new();
+            let mut local_skols: Vec<(u32, String)> = Vec::new();
+            let meta_mark = self.metas.subst.len();
             loop {
                 match cur {
                     Ty::Forall(ids, preds, body) => {
                         let sk = self.metas.skolemise_bound(&ids);
+                        for s in &sk {
+                            if let Ty::Skol(id, name) = s {
+                                local_skols.push((*id, name.clone()));
+                            }
+                        }
                         for p in &preds {
                             let ps = super::types::subst_bound_pred(p, &ids, &sk);
                             for a in &ps.args {
@@ -416,8 +524,13 @@ impl Checker {
                     }
                 }
             }
+            let subst_log_mark = self.metas.subst_log.len();
+            if !local_skols.is_empty() {
+                self.metas.subst_log_depth += 1;
+            }
             let dparams: Vec<String> = all_preds.iter().map(|_| self.fresh_name("dq")).collect();
             let givens_len = self.givens.len();
+            let saved_skol_binds = self.metas.skol_binds.clone();
             for (p, d) in all_preds.iter().zip(&dparams) {
                 self.add_given(super::Given { pred: p.clone(), ev: Core::Var(d.clone()) });
             }
@@ -428,6 +541,13 @@ impl Checker {
                 Ok(c) => c,
                 Err(e) => {
                     self.givens.truncate(givens_len);
+                    self.metas.skol_binds = saved_skol_binds;
+                    if !local_skols.is_empty() {
+                        self.metas.subst_log_depth = self.metas.subst_log_depth.saturating_sub(1);
+                        if self.metas.subst_log_depth == 0 {
+                            self.metas.subst_log.clear();
+                        }
+                    }
                     for id in &recorded_skols {
                         self.skol_kind_tys.remove(id);
                         self.skol_kinds.remove(id);
@@ -441,8 +561,18 @@ impl Checker {
                 .zip(dparams.iter().map(|d| Core::Var(d.clone())))
                 .collect();
             let (inner, deferred) = self.defer_under(inner, &under, false);
-            let solved = self.solve(inner);
+            let solved = self.solve(inner).and_then(|res| {
+                self.check_rankn_skol_escape(&local_skols, meta_mark, subst_log_mark)?;
+                Ok(res)
+            });
             self.givens.truncate(givens_len);
+            self.metas.skol_binds = saved_skol_binds;
+            if !local_skols.is_empty() {
+                self.metas.subst_log_depth = self.metas.subst_log_depth.saturating_sub(1);
+                if self.metas.subst_log_depth == 0 {
+                    self.metas.subst_log.clear();
+                }
+            }
             for id in &recorded_skols {
                 self.skol_kind_tys.remove(id);
                 if solved.is_err() {
@@ -482,12 +612,30 @@ impl Checker {
         }
         if let (Ty::ForallVis(i1, b1), Ty::ForallVis(i2, b2)) = (&act, &exp) {
             let mut recorded_skols = Vec::new();
+            let meta_mark = self.metas.subst.len();
             let sk = self.metas.skolemise_bound(&[*i1])[0].clone();
+            let mut local_skols = Vec::new();
+            if let Ty::Skol(id, name) = &sk {
+                local_skols.push((*id, name.clone()));
+            }
+            let subst_log_mark = self.metas.subst_log.len();
+            if !local_skols.is_empty() {
+                self.metas.subst_log_depth += 1;
+            }
             let x = self.metas.prune(&super::types::subst_bound(b1, &[*i1], std::slice::from_ref(&sk)));
             let y = self.metas.prune(&super::types::subst_bound(b2, &[*i2], std::slice::from_ref(&sk)));
             self.record_skol_kind_sigs(&x, &mut recorded_skols);
             self.record_skol_kind_sigs(&y, &mut recorded_skols);
-            let res = self.subsume(core, &x, &y);
+            let res = self.subsume(core, &x, &y).and_then(|c| {
+                self.check_rankn_skol_escape(&local_skols, meta_mark, subst_log_mark)?;
+                Ok(c)
+            });
+            if !local_skols.is_empty() {
+                self.metas.subst_log_depth = self.metas.subst_log_depth.saturating_sub(1);
+                if self.metas.subst_log_depth == 0 {
+                    self.metas.subst_log.clear();
+                }
+            }
             for id in &recorded_skols {
                 self.skol_kind_tys.remove(id);
                 if res.is_err() {
@@ -1237,7 +1385,13 @@ impl Checker {
         } else {
             Expr::Var(op.clone(), loc)
         };
-        self.infer_app_spine(&head, vec![arg], expected)
+        let (core, ty) = self.infer_app_spine(&head, vec![arg], expected)?;
+        if !self.postfix_operators {
+            let a = self.meta();
+            let b = self.meta();
+            self.unify_at(&ty, &Ty::fun(a, b))?;
+        }
+        Ok((core, ty))
     }
 
     /// A right operator section `(\`op\` e)`: infers `op`, peels its first two arrow parameters
@@ -1482,6 +1636,7 @@ impl Checker {
                     Ok(inner_ty)
                 }
             }
+            Expr::EmbType(t, _) => self.visible_type_argument(t),
             _ => Err(super::TcError {
                 loc,
                 msg: "Illegal term expression in required type argument".into(),
@@ -2016,8 +2171,19 @@ impl Checker {
             }
             Expr::Sig(e, t, loc) => {
                 self.loc = *loc;
-                let scheme = self.sig_scheme(t, &[])?;
-                if scheme.nvars != 0 || !scheme.preds.is_empty() {
+                let partial_via_let = t.first_wildcard(self.named_wildcards).is_some_and(|(w, _)| {
+                    w != "_" || matches!(t, Type::Qual(..) | Type::Forall { .. })
+                });
+                let scheme = if partial_via_let {
+                    None
+                } else {
+                    Some(self.sig_scheme(t, &[])?)
+                };
+                if partial_via_let
+                    || scheme
+                        .as_ref()
+                        .is_some_and(|sc| sc.nvars != 0 || !sc.preds.is_empty())
+                {
                     // `(e :: forall a. C a => t)` is `let v :: forall a. C a => t; v = e in v`.
                     let v = self.fresh_name("$sig");
                     let binding = crate::syntax::ast::Decl::Fun {
@@ -2041,6 +2207,7 @@ impl Checker {
                     let body = Expr::Var(QName::unqual(v), *loc);
                     return self.infer(&Expr::Let(vec![sig, binding], Box::new(body), *loc));
                 }
+                let scheme = scheme.expect("non-partial scheme");
                 let mark = self.wanted.len();
                 let c = self.check(e, &scheme.ty)?;
                 if let Type::App(head, inner) = t {
@@ -2062,13 +2229,21 @@ impl Checker {
                 Ok((c, scheme.ty))
             }
             Expr::Wild(loc) => self.report_hole("_", *loc, None),
-            Expr::AsPat(_, _, loc) | Expr::LazyPat(_, loc) | Expr::BangPat(_, loc) | Expr::ViewPat(_, _, loc) => {
+            Expr::AsPat(_, _, loc)
+            | Expr::LazyPat(_, loc)
+            | Expr::BangPat(_, loc)
+            | Expr::ViewPat(_, _, loc)
+            | Expr::OrPat(_, loc) => {
                 self.loc = *loc;
                 self.err("Pattern syntax in expression context")
             }
             Expr::QDo(_, _, loc) => {
                 self.loc = *loc;
                 self.err("internal: qualified do reached the type checker")
+            }
+            Expr::EmbType(_, loc) => {
+                self.loc = *loc;
+                self.err("Illegal type expression in term position")
             }
         }
     }
@@ -2091,11 +2266,31 @@ impl Checker {
     /// types given by visible type application, the rest are fresh unification variables.
     /// Checks an argument of a constrained (rank-N) parameter type: its predicates are
     /// givens, and the argument becomes a function of their dictionaries.
-    fn check_qual_arg(&mut self, a: &Expr, preds: &[Pred], body: &Ty, outer_ty_skols: &[Ty]) -> TR<Core> {
-        self.with_application_scope(|tc| tc.check_qual_arg_body(a, preds, body, outer_ty_skols))
+    fn check_qual_arg(
+        &mut self,
+        a: &Expr,
+        preds: &[Pred],
+        body: &Ty,
+        outer_ty_skols: &[Ty],
+        local_skols: &[(u32, String)],
+        meta_mark: usize,
+        subst_log_mark: usize,
+    ) -> TR<Core> {
+        self.with_application_scope(|tc| {
+            tc.check_qual_arg_body(a, preds, body, outer_ty_skols, local_skols, meta_mark, subst_log_mark)
+        })
     }
 
-    fn check_qual_arg_body(&mut self, a: &Expr, preds: &[Pred], body: &Ty, outer_ty_skols: &[Ty]) -> TR<Core> {
+    fn check_qual_arg_body(
+        &mut self,
+        a: &Expr,
+        preds: &[Pred],
+        body: &Ty,
+        outer_ty_skols: &[Ty],
+        local_skols: &[(u32, String)],
+        meta_mark: usize,
+        subst_log_mark: usize,
+    ) -> TR<Core> {
         let dparams: Vec<String> = preds.iter().map(|_| self.fresh_name("dq")).collect();
         let givens_len = self.givens.len();
         let saved_skol_binds = self.metas.skol_binds.clone();
@@ -2172,6 +2367,7 @@ impl Checker {
                 }
                 self.retry_deferred()?;
             }
+            self.check_rankn_skol_escape(local_skols, meta_mark, subst_log_mark)?;
             let mut core = wrap_let(binds, ca);
             for d in dparams.into_iter().rev() {
                 core = Core::Lam(d, Box::new(core));
@@ -2227,11 +2423,18 @@ impl Checker {
         let mut all_preds: Vec<Pred> = Vec::new();
         let mut all_dparams: Vec<String> = Vec::new();
         let mut recorded_skols: Vec<u32> = Vec::new();
+        let mut local_skols: Vec<(u32, String)> = Vec::new();
         let mut peeled_skols: Vec<Ty> = outer_ty_skols.to_vec();
+        let meta_mark = self.metas.subst.len();
         loop {
             match cur {
                 Ty::Forall(ids, preds, body) => {
                     let sk = self.metas.skolemise_bound(&ids);
+                    for s in &sk {
+                        if let Ty::Skol(id, name) = s {
+                            local_skols.push((*id, name.clone()));
+                        }
+                    }
                     peeled_skols.extend(sk.iter().cloned());
                     let mut ds = Vec::with_capacity(preds.len());
                     for p in &preds {
@@ -2285,6 +2488,10 @@ impl Checker {
             Some(mult) => Ty::mult_fun(mult, a, acc),
             None => Ty::fun(a, acc),
         });
+        let subst_log_mark = self.metas.subst_log.len();
+        if !local_skols.is_empty() {
+            self.metas.subst_log_depth += 1;
+        }
 
         let res = self.with_application_scope(|tc| {
             let givens_len = tc.givens.len();
@@ -2350,6 +2557,7 @@ impl Checker {
                     }
                     tc.retry_deferred()?;
                 }
+                tc.check_rankn_skol_escape(&local_skols, meta_mark, subst_log_mark)?;
                 let mut core = wrap_let(binds, ca);
                 if !all_dparams.is_empty() {
                     for step in &steps {
@@ -2385,6 +2593,12 @@ impl Checker {
             }
             result
         });
+        if !local_skols.is_empty() {
+            self.metas.subst_log_depth = self.metas.subst_log_depth.saturating_sub(1);
+            if self.metas.subst_log_depth == 0 {
+                self.metas.subst_log.clear();
+            }
+        }
 
         for id in &recorded_skols {
             self.skol_kind_tys.remove(id);
@@ -2588,6 +2802,11 @@ impl Checker {
         }
         for (&index, ty) in scheme.visible.iter().zip(explicit) {
             args[index as usize] = ty.clone();
+        }
+        for &index in &scheme.lifted_vars {
+            if let Some(arg) = args.get(index as usize) {
+                self.lifted_checks.push((arg.clone(), loc));
+            }
         }
         let mut inner_explicit = explicit.get(scheme.visible.len()..).unwrap_or(&[]);
         let ty = subst_gen(&scheme.ty, &args);
@@ -2846,6 +3065,17 @@ impl Checker {
                 }
                 self.bind_vis_ty_arg(inner, sk, seen_ty_binders)
             }
+            Pat::EmbType(t, tloc) => {
+                self.bind_invis_ty_arg(t, *tloc, sk, seen_ty_binders)?;
+                let inner = match t {
+                    Type::Sig(inner, _) => inner.as_ref(),
+                    _ => t,
+                };
+                if let Type::Var(v, _) = inner {
+                    self.visible_ty_binders.push((v.clone(), sk.clone()));
+                }
+                Ok(())
+            }
             _ => self.err("A visible type binder must be a type variable or ‘_’"),
         }
     }
@@ -3011,6 +3241,7 @@ impl Checker {
         }
         match p {
             Pat::Var(name, loc) => {
+                self.check_fixed_runtime_rep_binder(ty, *loc)?;
                 self.vars.insert(name.clone(), Scheme::mono(ty.clone()));
                 let tree = track.then(|| PatUsageTree::Var {
                     name: name.clone(),
@@ -3019,6 +3250,7 @@ impl Checker {
                 Ok((CPat::Var(name.clone()), tree))
             }
             Pat::Wild(loc) => {
+                self.check_fixed_runtime_rep_binder(ty, *loc)?;
                 let tree = track.then_some(PatUsageTree::Wild { loc: *loc });
                 Ok((CPat::Wild, tree))
             }
@@ -3301,13 +3533,74 @@ impl Checker {
                 });
                 Ok((CPat::View(ce, Box::new(inner)), tree))
             }
+            Pat::Or(alts, loc) => {
+                self.loc = *loc;
+                let mut calts = Vec::with_capacity(alts.len());
+                for alt in alts {
+                    let givens_mark = self.givens.len();
+                    let (cp, _) = self.check_pat_usage(alt, ty, false)?;
+                    self.givens.truncate(givens_mark);
+                    calts.push(cp);
+                }
+                Ok((CPat::Or(calts), track.then_some(PatUsageTree::Wild { loc: *loc })))
+            }
             Pat::TyArg(_, loc) => {
                 self.loc = *loc;
                 self.err("Illegal invisible type pattern in this position")
             }
+            Pat::EmbType(_, loc) => {
+                self.loc = *loc;
+                self.err("Illegal visible type pattern in this position")
+            }
+            Pat::PatSyn(cq, inner, _, loc) => {
+                let key = self.resolve_key(&qkey(cq));
+                if let Some(scheme) = self.env.patsyn_req.get(&key).cloned() {
+                    let (res_ty, preds, _) = self.metas.instantiate(&scheme, self.level);
+                    let saved = self.loc;
+                    self.loc = *loc;
+                    let unified = self.unify_at(&res_ty, ty).is_ok();
+                    self.loc = saved;
+                    if unified {
+                        for pred in preds {
+                            let ev = self.fresh_name("ps");
+                            self.wanted.push(Wanted {
+                                pred,
+                                ev,
+                                loc: *loc,
+                                origin: super::WantedOrigin::Other,
+                            });
+                        }
+                    }
+                }
+                self.check_pat_usage(inner, ty, track)
+            }
             Pat::OpChain(..) => self.err("internal: unresolved pattern operator"),
             Pat::Splice(..) => self.err("internal: unexpanded pattern splice"),
         }
+    }
+
+    /// Whether `con` is a GADT constructor (either its result type constrains/repeats type
+    /// parameters or its context carries an equality predicate).
+    fn is_gadt_con(con: &super::env::DataCon) -> bool {
+        if con.scheme.preds.iter().any(|p| super::solve::is_eq_class(&p.class)) {
+            return true;
+        }
+        let mut res = &con.scheme.ty;
+        for _ in 0..con.arity {
+            match res.as_fun() {
+                Some((_, r)) => res = r,
+                None => return false,
+            }
+        }
+        let (_, args) = res.strip_kind_sig().split_apps();
+        let mut seen = std::collections::HashSet::new();
+        for a in args {
+            match a.strip_kind_sig() {
+                Ty::Gen(i) if seen.insert(*i) => {}
+                _ => return true,
+            }
+        }
+        false
     }
 
     /// The field types and field multiplicities of a constructor pattern, after unifying its result
@@ -3372,13 +3665,58 @@ impl Checker {
         let (cur_n, ty_n) = if families { (self.normalize(&cur), self.normalize(ty)) } else { (cur.clone(), ty.clone()) };
         let refinements = self.metas.skol_binds.len();
         let mut fam_eqs = Vec::new();
-        if let Err(err) = self.metas.unify_refine_collecting(&cur_n, &ty_n, &mut fam_eqs) {
+        let is_gadt = Self::is_gadt_con(&con);
+        let mut inaccessible = false;
+        let same_head = if is_gadt {
+            let cur_p = self.metas.prune(&cur_n);
+            let ty_p = self.metas.prune(&ty_n);
+            let (h1, a1) = cur_p.strip_kind_sig().split_apps();
+            let (h2, a2) = ty_p.strip_kind_sig().split_apps();
+            match (h1.strip_kind_sig(), h2.strip_kind_sig()) {
+                (Ty::Con(c1), Ty::Con(c2)) => c1 == c2 && a1.len() == a2.len(),
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if same_head {
+            let cp = self.metas.checkpoint();
+            let saved_skol_binds = self.metas.skol_binds.clone();
+            if let Err(err) = self.metas.unify_refine_collecting(&cur_n, &ty_n, &mut fam_eqs) {
+                let detail = self.format_unify_error(&cur, ty, err).msg;
+                self.metas.rollback(cp);
+                self.metas.skol_binds = saved_skol_binds;
+                fam_eqs.clear();
+                inaccessible = true;
+                self.warnings.push((
+                    self.loc,
+                    format!(
+                        "Inaccessible code in a pattern with constructor ‘{}’\n{detail}",
+                        super::types::unqualify(key)
+                    ),
+                    crate::diagnostic::Warning::InaccessibleCode,
+                ));
+            } else {
+                self.metas.commit(cp);
+            }
+        } else if let Err(err) = self.metas.unify_refine_collecting(&cur_n, &ty_n, &mut fam_eqs) {
             return Err(self.format_unify_error(&cur, ty, err));
         }
         let mut kind_refined = false;
-        self.refine_gadt_skol_kinds(&cur_n, &ty_n, &mut kind_refined)?;
+        if !inaccessible {
+            self.refine_gadt_skol_kinds(&cur_n, &ty_n, &mut kind_refined)?;
+        }
+        if inaccessible && !self.in_pat_bind {
+            self.add_given(super::Given {
+                pred: Pred {
+                    class: super::solve::UNSATISFIABLE_CLASS.into(),
+                    args: vec![Ty::con("#\"Inaccessible GADT branch\"")],
+                },
+                ev: Core::Fail("inaccessible GADT branch".into()),
+            });
+        }
         // A refinement can make a family given reduce to more equalities.
-        if self.metas.skol_binds.len() != refinements || kind_refined {
+        if !inaccessible && (self.metas.skol_binds.len() != refinements || kind_refined) {
             self.attach_skol_kind_sigs()?;
             self.refine_family_givens();
         }
@@ -3700,8 +4038,8 @@ impl Checker {
                 self.con_gadt_info(con).is_some_and(|info| !info.refined.is_empty())
                     || fields.iter().any(|(_, p)| p.as_ref().is_some_and(|p| self.pat_has_gadt_refinement(p)))
             }
-            Pat::Tuple(ps, _) | Pat::List(ps, _) => ps.iter().any(|p| self.pat_has_gadt_refinement(p)),
-            Pat::Bang(s, _) | Pat::Lazy(s, _) | Pat::As(_, s, _) | Pat::Sig(s, _, _) | Pat::View(_, s, _) => {
+            Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Or(ps, _) => ps.iter().any(|p| self.pat_has_gadt_refinement(p)),
+            Pat::Bang(s, _) | Pat::Lazy(s, _) | Pat::As(_, s, _) | Pat::Sig(s, _, _) | Pat::View(_, s, _) | Pat::PatSyn(_, s, _, _) => {
                 self.pat_has_gadt_refinement(s)
             }
             _ => false,
@@ -3728,7 +4066,7 @@ impl Checker {
                     || fields.iter().any(|(_, p)| p.as_ref().is_some_and(|p| self.pat_may_introduce_constraints(p)))
             }
             Pat::Tuple(ps, _) | Pat::List(ps, _) => ps.iter().any(|p| self.pat_may_introduce_constraints(p)),
-            Pat::Bang(s, _) | Pat::Lazy(s, _) | Pat::As(_, s, _) | Pat::Sig(s, _, _) | Pat::View(_, s, _) => {
+            Pat::Bang(s, _) | Pat::Lazy(s, _) | Pat::As(_, s, _) | Pat::Sig(s, _, _) | Pat::View(_, s, _) | Pat::PatSyn(_, s, _, _) => {
                 self.pat_may_introduce_constraints(s)
             }
             _ => false,
@@ -3745,7 +4083,7 @@ impl Checker {
         let zscrut = self.metas.zonk(scrut_ty);
         let zscrut_stripped = zscrut.strip_kind_sig();
         match pat {
-            Pat::Bang(s, _) | Pat::Lazy(s, _) | Pat::As(_, s, _) => {
+            Pat::Bang(s, _) | Pat::Lazy(s, _) | Pat::As(_, s, _) | Pat::PatSyn(_, s, _, _) => {
                 self.preshape_gadt_scrutinee(s, &zscrut);
             }
             // Do not pre-shape beneath an explicit pattern type signature.
@@ -3864,7 +4202,7 @@ impl Checker {
         let zscrut = self.metas.zonk(scrut_ty);
         let zscrut_stripped = zscrut.strip_kind_sig();
         match pat {
-            Pat::Bang(s, _) | Pat::Lazy(s, _) | Pat::As(_, s, _) => {
+            Pat::Bang(s, _) | Pat::Lazy(s, _) | Pat::As(_, s, _) | Pat::PatSyn(_, s, _, _) => {
                 self.collect_gadt_refined_metas(s, &zscrut, out);
             }
             // Do not pre-skolemize metas beneath an explicit pattern type signature
@@ -4125,7 +4463,9 @@ impl Checker {
                                 tc.known_cons.push((sv.to_string(), con_key));
                             }
                         }
+                        let pre_rhs_metas = tc.collect_unbound_unsigned_metas();
                         let body = tc.rhs_body(&a.rhs, res)?;
+                        tc.check_gadt_untouchable(&mark, &pre_rhs_metas, a.loc)?;
                         let su = if let Some(pt) = pat_tree {
                             if let Some(m) = lam_mult {
                                 if !tc.is_mult_many_pruned(m) {
@@ -4165,7 +4505,9 @@ impl Checker {
                                 self.known_cons.push((sv.to_string(), con_key));
                             }
                         }
+                        let pre_rhs_metas = self.collect_unbound_unsigned_metas();
                         let body = self.rhs_body(&a.rhs, res)?;
+                        self.check_gadt_untouchable(&mark, &pre_rhs_metas, a.loc)?;
                         Ok((pat, body))
                     })();
                     let (mut pat, body) = match body_res {
@@ -4573,8 +4915,10 @@ impl Checker {
             Pat::Bang(sub, _)
             | Pat::Sig(sub, _, _)
             | Pat::As(_, sub, _)
+            | Pat::PatSyn(_, sub, _, _)
             | Pat::View(_, sub, _) => self.irrefutable(sub),
             Pat::Tuple(ps, _) => ps.iter().all(|p| self.irrefutable(p)),
+            Pat::Or(ps, _) => ps.iter().any(|p| self.irrefutable(p)),
             Pat::Rec { con, fields, .. } => {
                 let single = self
                     .env
@@ -5271,9 +5615,32 @@ pub fn wrap_let(binds: Vec<(String, Core)>, body: Core) -> Core {
 pub fn prim_lit(p: &crate::syntax::token::PrimLit, negative: bool) -> (Core, &'static str) {
     use crate::syntax::token::PrimLit;
     let sign = if negative { "-" } else { "" };
+    let parse_signed = |s: &str| -> i128 {
+        let text = if negative {
+            if let Some(rest) = s.strip_prefix('-') {
+                rest.to_string()
+            } else {
+                format!("-{s}")
+            }
+        } else {
+            s.to_string()
+        };
+        text.parse::<i128>().unwrap_or(0)
+    };
+    let parse_unsigned = |s: &str| -> u64 {
+        parse_signed(s) as u64
+    };
     match p {
-        PrimLit::Int(s) => (Core::Lit(CLit::Int(format!("{sign}{s}").parse().unwrap_or(0))), "GHC.Prim.Int#"),
-        PrimLit::Word(s) => (Core::Lit(CLit::Int(s.parse::<i128>().unwrap_or(0) as u64 as i64)), "GHC.Prim.Word#"),
+        PrimLit::Int(s) => (Core::Lit(CLit::Int(parse_signed(s) as i64)), "GHC.Prim.Int#"),
+        PrimLit::Word(s) => (Core::Lit(CLit::Int(parse_unsigned(s) as i64)), "GHC.Prim.Word#"),
+        PrimLit::Int8(s) => (Core::Lit(CLit::Int(parse_signed(s) as i8 as i64)), "GHC.Prim.Int8#"),
+        PrimLit::Word8(s) => (Core::Lit(CLit::Int(parse_unsigned(s) as u8 as i64)), "GHC.Prim.Word8#"),
+        PrimLit::Int16(s) => (Core::Lit(CLit::Int(parse_signed(s) as i16 as i64)), "GHC.Prim.Int16#"),
+        PrimLit::Word16(s) => (Core::Lit(CLit::Int(parse_unsigned(s) as u16 as i64)), "GHC.Prim.Word16#"),
+        PrimLit::Int32(s) => (Core::Lit(CLit::Int(parse_signed(s) as i32 as i64)), "GHC.Prim.Int32#"),
+        PrimLit::Word32(s) => (Core::Lit(CLit::Int(parse_unsigned(s) as u32 as i64)), "GHC.Prim.Word32#"),
+        PrimLit::Int64(s) => (Core::Lit(CLit::Int(parse_signed(s) as i64)), "GHC.Prim.Int64#"),
+        PrimLit::Word64(s) => (Core::Lit(CLit::Int(parse_unsigned(s) as i64)), "GHC.Prim.Word64#"),
         PrimLit::Float(s) => (Core::Lit(CLit::Double(format!("{sign}{s}").parse().unwrap_or(0.0))), "GHC.Prim.Float#"),
         PrimLit::Double(s) => (Core::Lit(CLit::Double(format!("{sign}{s}").parse().unwrap_or(0.0))), "GHC.Prim.Double#"),
         PrimLit::Char(c) => (Core::Lit(CLit::Char(*c)), "GHC.Prim.Char#"),
@@ -5389,7 +5756,7 @@ fn pat_is_simple_defer(p: &Pat) -> bool {
     match p {
         Pat::Var(..) | Pat::Wild(..) => true,
         Pat::Tuple(ps, _) => ps.iter().all(pat_is_simple_defer),
-        Pat::Lazy(q, ..) | Pat::Bang(q, ..) | Pat::As(_, q, ..) | Pat::Sig(q, ..) => pat_is_simple_defer(q),
+        Pat::Lazy(q, ..) | Pat::Bang(q, ..) | Pat::As(_, q, ..) | Pat::Sig(q, ..) | Pat::PatSyn(_, q, ..) => pat_is_simple_defer(q),
         Pat::Con(q, ps, _) if q.name == "()" && ps.is_empty() => true,
         _ => false,
     }
@@ -5635,7 +6002,7 @@ fn wrap_cpat_binds(pat: &mut CPat, binds: &[(String, Core)]) {
             wrap_cpat_binds(inner, binds);
         }
         CPat::As(_, p) | CPat::Bang(p) | CPat::Lazy(p) => wrap_cpat_binds(p, binds),
-        CPat::Con(_, ps) | CPat::Ordered(_, ps, _) => {
+        CPat::Con(_, ps) | CPat::Ordered(_, ps, _) | CPat::Or(ps) => {
             for p in ps {
                 wrap_cpat_binds(p, binds);
             }
@@ -5665,7 +6032,7 @@ pub(super) fn wrap_cpat_needed_binds(pat: &mut CPat, binds: &[(String, Core)]) {
             wrap_cpat_needed_binds(inner, binds);
         }
         CPat::As(_, p) | CPat::Bang(p) | CPat::Lazy(p) => wrap_cpat_needed_binds(p, binds),
-        CPat::Con(_, ps) | CPat::Ordered(_, ps, _) => {
+        CPat::Con(_, ps) | CPat::Ordered(_, ps, _) | CPat::Or(ps) => {
             for p in ps {
                 wrap_cpat_needed_binds(p, binds);
             }

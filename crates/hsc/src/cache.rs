@@ -349,7 +349,11 @@ macro_rules! bin_enum {
 
 bin_struct!(Loc { line, col });
 bin_struct!(QName { qual, name });
-bin_enum!(PrimLit { 0 => Int(a), 1 => Word(a), 2 => Float(a), 3 => Double(a), 4 => Char(a), 5 => Str(a) });
+bin_enum!(PrimLit {
+    0 => Int(a), 1 => Word(a), 2 => Float(a), 3 => Double(a), 4 => Char(a), 5 => Str(a),
+    6 => Int8(a), 7 => Word8(a), 8 => Int16(a), 9 => Word16(a),
+    10 => Int32(a), 11 => Word32(a), 12 => Int64(a), 13 => Word64(a)
+});
 bin_enum!(Lit { 0 => Prim(a), 1 => Int(a), 2 => Frac(a), 3 => Char(a), 4 => Str(a) });
 bin_struct!(TyVarBind { name, kind, inferred });
 bin_enum!(Type {
@@ -362,7 +366,7 @@ bin_enum!(Pat {
     0 => Var(a, b), 1 => Wild(a), 2 => Lit(a, b), 3 => NegLit(a, b), 4 => Con(a, b, c),
     5 => Rec { con, fields, dotdot, loc }, 6 => Tuple(a, b), 7 => List(a, b), 8 => As(a, b, c),
     9 => Lazy(a, b), 10 => Bang(a, b), 11 => Sig(a, b, c), 12 => View(a, b, c), 13 => OpChain(a, b),
-    14 => Splice(a, b), 15 => TyArg(a, b),
+    14 => Splice(a, b), 15 => TyArg(a, b), 16 => Or(a, b), 17 => EmbType(a, b), 18 => PatSyn(a, b, c, d),
 });
 bin_enum!(PatOpItem { 0 => Operand(a), 1 => Op(a, b) });
 
@@ -386,6 +390,7 @@ impl Bin for Expr {
             Expr::Sig(a, b, c) => { w.u8(12); a.put(w); b.put(w); c.put(w); }
             Expr::RecCon { con, fields, dotdot, loc } => { w.u8(13); con.put(w); fields.put(w); dotdot.put(w); loc.put(w); }
             Expr::RecUpd(a, b, c) => { w.u8(14); a.put(w); b.put(w); c.put(w); }
+            Expr::EmbType(a, b) => { w.u8(15); a.put(w); b.put(w); }
             _ => w.ok = false,
         }
     }
@@ -406,6 +411,7 @@ impl Bin for Expr {
             12 => Expr::Sig(Bin::get(r)?, Bin::get(r)?, Bin::get(r)?),
             13 => Expr::RecCon { con: Bin::get(r)?, fields: Bin::get(r)?, dotdot: Bin::get(r)?, loc: Bin::get(r)? },
             14 => Expr::RecUpd(Bin::get(r)?, Bin::get(r)?, Bin::get(r)?),
+            15 => Expr::EmbType(Bin::get(r)?, Bin::get(r)?),
             _ => return None,
         })
     }
@@ -453,14 +459,14 @@ bin_enum!(EntKind { 0 => PatSyn, 1 => Var, 2 => Con, 3 => Field, 4 => Method, 5 
 bin_struct!(Entity { kind, global, subs, fields });
 bin_struct!(PatSynDef { params, names, pat, builder, arg_types });
 bin_enum!(Trust { 0 => Safe, 1 => Trustworthy, 2 => SafeInferred, 3 => Unsafe });
-bin_struct!(Iface { module, exports, fixities, patsyns, no_selectors, trust });
+bin_struct!(Iface { module, exports, fixities, patsyns, no_selectors, trust, deprecations });
 
 bin_struct!(Pred { class, args });
 bin_enum!(Ty {
     0 => Con(a), 1 => App(a, b), 2 => Meta(a), 3 => Skol(a, b), 4 => Gen(a), 5 => Qual(a, b), 6 => Bound(a), 7 => Forall(a, b, c),
     8 => ForallVis(a, b),
 });
-bin_struct!(Scheme { nvars, names, visible, preds, ty });
+bin_struct!(Scheme { nvars, names, visible, preds, ty, lifted_vars });
 bin_enum!(Kind { 0 => Star, 1 => Arr(a, b), 2 => Meta(a), 3 => Gen(a), 4 => Con(a), 5 => App(a, b), 6 => Forall(a, b), 7 => Bound(a) });
 bin_struct!(TyConInfo { arity, cons, is_boot_abstract });
 bin_struct!(DataCon { name, tycon, tag, arity, scheme, fields, newtype, strict, field_mults });
@@ -472,6 +478,7 @@ bin_struct!(InstInfo { class, nvars, ctx, head, dict, kinds, var_kinds, is_safe_
 bin_struct!(FamEqn { nvars, args, rhs, kinds, default, var_kinds, implicit_kinds });
 bin_struct!(FamilyInfo { arity, data, closed, equations, injective, assoc_params, assoc_class });
 
+bin_enum!(Role { 0 => Nominal, 1 => Representational, 2 => Phantom, 3 => Infer });
 bin_enum!(CLit { 0 => Integer(a), 1 => Int(a), 2 => Double(a), 3 => Frac(a), 4 => Char(a), 5 => Str(a), 6 => Addr(a) });
 bin_enum!(Core {
     0 => Var(a), 1 => Lit(a), 2 => App(a, b), 3 => Lam(a, b), 4 => Let(a, b), 5 => Case(a, b, c), 6 => Con(a, b), 7 => Prim(a, b), 8 => Fail(a),
@@ -484,7 +491,8 @@ bin_struct!(TopBind { name, body });
 /// What the environment had before a module was checked: enough to tell its additions.
 pub struct Snapshot {
     instances: usize,
-    keys: [usize; 9],
+    complete_sets: usize,
+    keys: [usize; 11],
     family_eqns: FxHashMap<String, usize>,
     /// A boot interface already declared some of this module's names and instances.
     owner: Option<String>,
@@ -506,17 +514,22 @@ pub struct EnvDelta {
     pub values: Vec<(String, Scheme)>,
     pub fields: Vec<(String, Vec<(String, usize)>)>,
     pub kinds: Vec<(String, Kind)>,
+    pub tycon_roles: Vec<(String, Vec<Role>)>,
+    pub complete_sets: Vec<(Vec<String>, Option<String>)>,
+    pub patsyn_req: Vec<(String, Scheme)>,
 }
 
-bin_struct!(EnvDelta { data_decls, families, family_eqns, tycons, synonyms, datacons, classes, instances, values, fields, kinds });
+bin_struct!(EnvDelta { data_decls, families, family_eqns, tycons, synonyms, datacons, classes, instances, values, fields, kinds, tycon_roles, complete_sets, patsyn_req });
 
 pub fn snapshot(env: &Env, kinds: &EnvMap<Kind>) -> Snapshot {
     Snapshot {
         instances: env.instances.len(),
+        complete_sets: env.complete_sets.len(),
         keys: [
             env.data_decls.mark(), env.families.mark(), env.tycons.mark(),
             env.synonyms.mark(), env.datacons.mark(), env.classes.mark(),
             env.values.mark(), env.fields.mark(), kinds.mark(),
+            env.tycon_roles.mark(), env.patsyn_req.mark(),
         ],
         family_eqns: env.families.iter().map(|(n, f)| (n.clone(), f.equations.len())).collect(),
         owner: None,
@@ -589,6 +602,9 @@ pub fn delta(env: &Env, kinds: &EnvMap<Kind>, snap: &Snapshot, resolve: impl Fn(
         values: new(&env.values, k[6], owner),
         fields: new(&env.fields, k[7], owner),
         kinds: new(kinds, k[8], owner).into_iter().map(|(n, kd)| (n, resolve(&kd))).collect(),
+        tycon_roles: new(&env.tycon_roles, k[9], owner),
+        complete_sets: env.complete_sets[snap.complete_sets.min(env.complete_sets.len())..].to_vec(),
+        patsyn_req: new(&env.patsyn_req, k[10], owner),
     }
 }
 
@@ -609,11 +625,18 @@ pub fn apply(env: &mut Env, kinds: &mut EnvMap<Kind>, d: EnvDelta) {
     env.values.extend(d.values);
     env.fields.extend(d.fields);
     kinds.extend(d.kinds);
+    env.tycon_roles.extend(d.tycon_roles);
+    for cs in d.complete_sets {
+        if !env.complete_sets.contains(&cs) {
+            env.complete_sets.push(cs);
+        }
+    }
+    env.patsyn_req.extend(d.patsyn_req);
 }
 
 // ----- entries ---------------------------------------------------------------------------
 
-const MAGIC: &str = "hsc-module-cache 27";
+const MAGIC: &str = "hsc-module-cache 32";
 const CORE_MAGIC: &str = "hsc-module-core 1";
 
 /// Cached module metadata (everything needed to typecheck downstream modules without decoding
@@ -1206,8 +1229,8 @@ mod tests {
         let lin_arrow = Ty::mult_fun(Ty::con(MULT_ONE), Ty::Gen(0), Ty::Gen(0));
         let poly_arrow = Ty::mult_fun(Ty::Gen(0), Ty::Gen(1), Ty::Gen(1));
         let mut env = EnvDelta::default();
-        env.values.push(("Lin.idL".into(), Scheme { nvars: 1, preds: Vec::new(), ty: lin_arrow.clone(), names: vec!["a".into()], visible: vec![0] }));
-        env.values.push(("Lin.idPoly".into(), Scheme { nvars: 2, preds: Vec::new(), ty: poly_arrow.clone(), names: vec!["m".into(), "a".into()], visible: vec![0, 1] }));
+        env.values.push(("Lin.idL".into(), Scheme { nvars: 1, preds: Vec::new(), ty: lin_arrow.clone(), names: vec!["a".into()], visible: vec![0], lifted_vars: Vec::new() }));
+        env.values.push(("Lin.idPoly".into(), Scheme { nvars: 2, preds: Vec::new(), ty: poly_arrow.clone(), names: vec!["m".into(), "a".into()], visible: vec![0, 1], lifted_vars: Vec::new() }));
         let dc = DataCon {
             name: "Lin.MkPair".into(),
             tycon: "Lin.Pair".into(),
@@ -1227,6 +1250,7 @@ mod tests {
                 ),
                 names: vec!["a".into(), "b".into()],
                 visible: vec![0, 1],
+                lifted_vars: Vec::new(),
             },
             fields: vec!["Lin.pLin".into(), "Lin.pMany".into()],
             newtype: false,

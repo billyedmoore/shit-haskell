@@ -27,17 +27,26 @@ pub(crate) enum Warning {
     UnusedTopBinds,
     UnusedLocalBinds,
     UnusedMatches,
+    InaccessibleCode,
+    Deprecations,
+    DodgyExports,
+    DodgyImports,
+    NameShadowing,
+    Orphans,
+    TypeDefaults,
 }
 
 impl Warning {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 29] = [
         Self::Tabs, Self::MissingSignatures, Self::MissingFields, Self::UnrecognisedPragmas,
         Self::MissingDerivingStrategies, Self::MissingMethods, Self::MissingExportLists,
         Self::MissingImportLists, Self::DuplicateExports, Self::DeprecatedFlags,
         Self::UntickedPromotedConstructors, Self::DataKindsTypeConstructors, Self::IncompleteMinimal,
         Self::IncompletePatterns, Self::IncompleteUniPatterns, Self::OverlappingPatterns,
         Self::IncompleteRecordUpdates, Self::SafeHaskell, Self::UnusedImports, Self::UnusedTopBinds,
-        Self::UnusedLocalBinds, Self::UnusedMatches,
+        Self::UnusedLocalBinds, Self::UnusedMatches, Self::InaccessibleCode,
+        Self::Deprecations, Self::DodgyExports, Self::DodgyImports, Self::NameShadowing,
+        Self::Orphans, Self::TypeDefaults,
     ];
 
     fn name(self) -> Option<&'static str> {
@@ -63,6 +72,13 @@ impl Warning {
             Self::UnusedTopBinds => "unused-top-binds",
             Self::UnusedLocalBinds => "unused-local-binds",
             Self::UnusedMatches => "unused-matches",
+            Self::InaccessibleCode => "inaccessible-code",
+            Self::Deprecations => "deprecations",
+            Self::DodgyExports => "dodgy-exports",
+            Self::DodgyImports => "dodgy-imports",
+            Self::NameShadowing => "name-shadowing",
+            Self::Orphans => "orphans",
+            Self::TypeDefaults => "type-defaults",
         })
     }
 
@@ -79,6 +95,8 @@ impl Warning {
                 | Self::IncompleteMinimal
                 | Self::OverlappingPatterns
                 | Self::SafeHaskell
+                | Self::InaccessibleCode
+                | Self::Deprecations
         )
     }
 
@@ -91,13 +109,19 @@ impl Warning {
                     | Self::UnusedTopBinds
                     | Self::UnusedLocalBinds
                     | Self::UnusedMatches
+                    | Self::DodgyExports
+                    | Self::DodgyImports
             )
     }
 
     fn in_wall(self) -> bool {
         !matches!(
             self,
-            Self::MissingDerivingStrategies | Self::MissingExportLists | Self::MissingImportLists | Self::UntickedPromotedConstructors
+            Self::MissingDerivingStrategies
+                | Self::MissingExportLists
+                | Self::MissingImportLists
+                | Self::UntickedPromotedConstructors
+                | Self::Orphans
         )
     }
 }
