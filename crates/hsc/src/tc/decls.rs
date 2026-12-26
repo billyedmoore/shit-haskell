@@ -2996,6 +2996,8 @@ impl Checker {
                 args: p.args.iter().map(|t| subst_gen(t, &skolems)).collect(),
             })
             .collect();
+        let head_refs: Vec<&Ty> = head.iter().collect();
+        self.infer_skol_kinds_from_sig(&head_refs, &ctx, &skolems);
         let dparams: Vec<String> = ctx.iter().map(|_| self.fresh_name("di")).collect();
         let givens_len = self.givens.len();
         // The instance head's variables scope over its methods.
