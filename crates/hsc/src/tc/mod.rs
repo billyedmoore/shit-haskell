@@ -990,11 +990,15 @@ impl Checker {
         }
         // `F as ~ F bs` for a data family: the arguments are equal.
         if let (Some((f1, a1)), Some((f2, a2))) = (self.family_app(&a), self.family_app(&e)) {
-            if f1 == f2 && a1.len() == a2.len() && self.is_data_family(&f1) {
-                for (x, y) in a1.iter().zip(&a2) {
-                    self.unify_fam(x, y)?;
+            if f1 == f2 && a1.len() == a2.len() {
+                if self.is_data_family(&f1)
+                    || a1.iter().zip(&a2).all(|(x, y)| families::eq_ignoring_kind_sigs(x, y))
+                {
+                    for (x, y) in a1.iter().zip(&a2) {
+                        self.unify_fam(x, y)?;
+                    }
+                    return Ok(());
                 }
-                return Ok(());
             }
             // An injective family (`= r | r -> a`): equal results have equal injective arguments.
             let injective = if f1 == f2 && a1.len() == a2.len() {
@@ -1980,12 +1984,8 @@ impl Checker {
         if let Ty::Skol(id, _) = stripped {
             return self.skol_kind_tys.get(id).cloned();
         }
-        let mut head = stripped;
-        let mut arg_count = 0usize;
-        while let Ty::App(f, _) = head {
-            head = f;
-            arg_count += 1;
-        }
+        let (head, args) = stripped.split_apps();
+        let arg_count = args.len();
         let Ty::Con(name) = head else {
             return None;
         };

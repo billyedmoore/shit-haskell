@@ -581,7 +581,10 @@ impl Checker {
         for eq in inner_deferred {
             let lhs = self.normalize(&self.metas.zonk(&eq.lhs));
             let rhs = self.normalize(&self.metas.zonk(&eq.rhs));
-            if lhs == rhs || self.metas.has_poisoned_meta(&lhs) || self.metas.has_poisoned_meta(&rhs) {
+            if super::families::eq_ignoring_kind_sigs(&lhs, &rhs)
+                || self.metas.has_poisoned_meta(&lhs)
+                || self.metas.has_poisoned_meta(&rhs)
+            {
                 continue;
             }
             if !restricted && eq.givens.is_empty() {
@@ -1106,7 +1109,7 @@ impl Checker {
         for eq in std::mem::take(&mut self.deferred_eqs) {
             let a = self.normalize(&eq.lhs);
             let b = self.normalize(&eq.rhs);
-            if a == b {
+            if super::families::eq_ignoring_kind_sigs(&a, &b) {
                 continue;
             }
             if !eq.givens.is_empty() {

@@ -5375,6 +5375,14 @@ pub fn compile_c_sources(sources: &[(PathBuf, Vec<String>)], dir: &Path) -> Resu
                     local.push(src.clone());
                     continue;
                 }
+                if src.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    matches!(
+                        e.to_ascii_lowercase().as_str(),
+                        "h" | "hh" | "hpp" | "hxx" | "h++" | "inc" | "inl"
+                    )
+                }) {
+                    continue;
+                }
                 // A library archive: its objects, all of them (the program finds its C functions by name).
                 if src.extension().is_some_and(|e| e == "a") {
                     let sub = dir.join(format!("a{i}"));

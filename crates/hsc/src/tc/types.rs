@@ -176,13 +176,38 @@ impl Ty {
         cur
     }
 
-    /// Head and arguments of a type application chain.
+    /// Outermost head of a type application chain (transparent to `(t :: k)` wrappers),
+    /// without allocating a `Vec` of arguments.
+    pub fn spine_head(&self) -> &Ty {
+        let mut t = self;
+        loop {
+            if let Some((inner, _)) = t.as_kind_sig() {
+                t = inner;
+                continue;
+            }
+            if let Ty::App(f, _) = t {
+                t = f;
+            } else {
+                return t;
+            }
+        }
+    }
+
+    /// Head and arguments of a type application chain (transparent to `(t :: k)` wrappers).
     pub fn split_apps(&self) -> (&Ty, Vec<&Ty>) {
         let mut args = Vec::new();
         let mut t = self;
-        while let Ty::App(f, a) = t {
-            args.push(a.as_ref());
-            t = f;
+        loop {
+            if let Some((inner, _)) = t.as_kind_sig() {
+                t = inner;
+                continue;
+            }
+            if let Ty::App(f, a) = t {
+                args.push(a.as_ref());
+                t = f;
+            } else {
+                break;
+            }
         }
         args.reverse();
         (t, args)
@@ -1265,6 +1290,17 @@ pub(super) fn show_mismatch_types(
 pub(super) fn find_mismatch(m: &Metas, actual: &Ty, expected: &Ty) -> Option<(Ty, Ty)> {
     let a = m.prune(actual);
     let e = m.prune(expected);
+    if let (Some((xa, ka)), Some((xe, ke))) = (a.as_kind_sig(), e.as_kind_sig()) {
+        let (zxa, zxe) = (m.zonk(xa), m.zonk(xe));
+        if zxa != zxe {
+            return Some(find_mismatch(m, &zxa, &zxe).unwrap_or((zxa, zxe)));
+        }
+        let (zka, zke) = (m.zonk(ka), m.zonk(ke));
+        if zka != zke {
+            return Some(find_mismatch(m, &zka, &zke).unwrap_or((zka, zke)));
+        }
+        return None;
+    }
     let (ha, args_a) = a.split_apps();
     let (he, args_e) = e.split_apps();
     if !args_a.is_empty() && args_a.len() == args_e.len() && m.prune(ha) == m.prune(he) {

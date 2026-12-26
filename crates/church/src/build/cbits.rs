@@ -21,10 +21,16 @@ pub fn compile_native_sources(
 ) -> Result<Vec<PathBuf>, String> {
     let mut sources: Vec<(PathBuf, bool)> = Vec::new(); // (rel_path, is_cxx)
     for c in &bi.c_sources {
-        sources.push((PathBuf::from(c), false));
+        let p = PathBuf::from(c);
+        if !is_header_file(&p) {
+            sources.push((p, false));
+        }
     }
     for cxx in &bi.cxx_sources {
-        sources.push((PathBuf::from(cxx), true));
+        let p = PathBuf::from(cxx);
+        if !is_header_file(&p) {
+            sources.push((p, true));
+        }
     }
     for asm in &bi.asm_sources {
         sources.push((PathBuf::from(asm), false));
@@ -244,9 +250,19 @@ pub fn copy_data_files(
     Ok(count)
 }
 
+fn is_header_file(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "h" | "hh" | "hpp" | "hxx" | "h++" | "inc" | "inl"
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::ghc_c_opts;
+    use super::{ghc_c_opts, is_header_file};
+    use std::path::Path;
 
     #[test]
     fn optc_drops_one_equals_and_splits_c_from_cxx() {
@@ -254,5 +270,14 @@ mod tests {
         let opts = ["-optc=-Wno-pointer-sign", "-optc-DX=1", "-optcxx=-std=c++17", "-optc", "-O2", "-optl-lfoo"];
         assert_eq!(ghc_c_opts(&opts, false), vec!["-Wno-pointer-sign", "-DX=1"]);
         assert_eq!(ghc_c_opts(&opts, true), vec!["-std=c++17"]);
+    }
+
+    #[test]
+    fn skips_header_files_in_c_sources() {
+        assert!(is_header_file(Path::new("cbits/processFlags.h")));
+        assert!(is_header_file(Path::new("cbits/foo.HPP")));
+        assert!(!is_header_file(Path::new("cbits/processFlags.c")));
+        assert!(!is_header_file(Path::new("cbits/foo.cpp")));
+        assert!(!is_header_file(Path::new("cbits/foo.S")));
     }
 }
