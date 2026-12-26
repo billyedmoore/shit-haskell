@@ -1102,14 +1102,14 @@ impl Checker {
             Vec::new()
         };
         for pass in 0..3 {
+            if pass > 0 && checked.iter().all(Option::is_some) {
+                break;
+            }
             if pass == 2 {
                 // Functional dependencies from earlier arguments (`Dict \\ f \\ g` where
                 // `HasDict c e | e -> c`) may determine a constraint variable before a constrained
                 // argument (`c => r`) is checked under it.
-                let pending: Vec<Pred> = self.wanted.iter().map(|w| w.pred.clone()).collect();
-                for p in &pending {
-                    self.improve(p)?;
-                }
+                self.improve_pending_wanteds()?;
             }
             for (i, ((orig_idx, a), p)) in val_spine.iter().zip(&params).enumerate() {
                 let rank = if constrained(self, p) {
@@ -4056,9 +4056,8 @@ impl Checker {
         // Functional dependencies from the scrutinee (`case evidence d of Dict -> r` where
         // `HasDict c e | e -> c`) may determine the scrutinee's type before matching opens a
         // local solver scope for an existential/GADT pattern.
-        let pending: Vec<Pred> = self.wanted.iter().map(|w| w.pred.clone()).collect();
-        for p in &pending {
-            self.improve(p)?;
+        if !self.wanted.is_empty() && self.has_metas(scrut_ty) {
+            self.improve_pending_wanteds()?;
         }
         // When a `case`/`\case` mixes GADT-refining and non-refining alternatives (e.g.
         // `GNil`, `GUnit`, `GMany` in GHC's `detRenameGraph`, or `(IsClientNot, SMethod_Exit)`

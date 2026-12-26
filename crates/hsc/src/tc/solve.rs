@@ -1734,18 +1734,18 @@ impl Checker {
                 binds.push((w.ev.clone(), core));
                 continue;
             }
-            // GHC Note [Instance and Given overlap]: if an in-scope given (or one of its
-            // superclasses) could match a wanted once its unification variables are known, do
-            // not commit to a top-level instance yet — even an `INCOHERENT` one (polysemy's
-            // `subsume_ = hoistSem $ hoist subsume_ . subsumeUnion` checks `hoist subsume_`
-            // before `subsumeUnion` fixes `?r1 := r`, and random-fu's `res = resolutionOf2 x`
-            // has `HasResolution r0` beside given `HasResolution r`).
-            if !self.givens.is_empty() && self.pred_has_metas(&pred) && self.given_could_match(&pred) {
-                residual.push(Wanted { pred, ..w });
-                continue;
-            }
             match self.find_instance_checked(&pred) {
                 InstLookup::Found { dict: inst_dict, ctx, unsafe_overlap_with } => {
+                    // GHC Note [Instance and Given overlap]: if an in-scope given (or one of its
+                    // superclasses) could match a wanted once its unification variables are known,
+                    // do not commit to a top-level instance yet — even an `INCOHERENT` one
+                    // (polysemy's `subsume_ = hoistSem $ hoist subsume_ . subsumeUnion` checks
+                    // `hoist subsume_` before `subsumeUnion` fixes `?r1 := r`, and random-fu's
+                    // `res = resolutionOf2 x` has `HasResolution r0` beside given `HasResolution r`).
+                    if !self.givens.is_empty() && self.pred_has_metas(&pred) && self.given_could_match(&pred) {
+                        residual.push(Wanted { pred, ..w });
+                        continue;
+                    }
                     if let Some(other_mod) = unsafe_overlap_with {
                         match self.safe_mode {
                             crate::syntax::extensions::SafeMode::Safe => {
@@ -1867,6 +1867,43 @@ impl Checker {
 
     /// Functional-dependency improvement: when the determining arguments of a predicate match an
     /// instance, the determined arguments are unified with the instance's.
+    /// Whether `improve` can make any progress for a predicate of class `cls`
+    /// (i.e., `cls` has functional dependencies, or a transitive superclass has
+    /// functional dependencies or is an equality constraint).
+    fn class_can_improve(&self, cls: &str) -> bool {
+        fn go<'a>(tc: &'a Checker, cls: &'a str, seen: &mut HashSet<&'a str>, depth: usize) -> bool {
+            if depth > 20 || !seen.insert(cls) {
+                return false;
+            }
+            if depth > 0 && is_eq_class(cls) {
+                return true;
+            }
+            let Some(info) = tc.class(cls) else { return false };
+            if !info.fundeps.is_empty() {
+                return true;
+            }
+            info.supers.iter().any(|sup| go(tc, &sup.class, seen, depth + 1))
+        }
+        let mut seen = HashSet::new();
+        go(self, cls, &mut seen, 0)
+    }
+
+    pub(super) fn improve_pending_wanteds(&mut self) -> TR<()> {
+        if self.wanted.is_empty() {
+            return Ok(());
+        }
+        let pending: Vec<Pred> = self
+            .wanted
+            .iter()
+            .filter(|w| self.class_can_improve(&w.pred.class))
+            .map(|w| w.pred.clone())
+            .collect();
+        for p in &pending {
+            self.improve(p)?;
+        }
+        Ok(())
+    }
+
     pub fn improve(&mut self, p: &Pred) -> TR<()> {
         self.improve_own(p)?;
         // The superclasses' dependencies improve it too (megaparsec's `MonadParsecDbg e s m`, whose
@@ -2891,12 +2928,57 @@ impl Checker {
         {
             return None;
         }
+        let mut seen = Vec::new();
         for g in self.givens.iter().rev() {
-            if let Some(found) = self.search_unsatisfiable_closure(&g.pred, &g.ev, 0) {
-                return Some(found);
+            if self.has_unsatisfiable_closure(&g.pred, 0, &mut seen) {
+                if let Some(found) = self.search_unsatisfiable_closure(&g.pred, &g.ev, 0) {
+                    return Some(found);
+                }
             }
         }
         None
+    }
+
+    fn has_unsatisfiable_closure(&self, have: &Pred, depth: usize, seen: &mut Vec<Pred>) -> bool {
+        if is_unsatisfiable_class(&have.class) {
+            return true;
+        }
+        if depth > 16 {
+            return false;
+        }
+        let owned;
+        let cur: &Pred = if have.class == super::convert::CONSTRAINT_VAR
+            || self.env.families.contains_key(&have.class)
+        {
+            owned = self.metas_zonk_pred(have);
+            if is_unsatisfiable_class(&owned.class) {
+                return true;
+            }
+            &owned
+        } else {
+            have
+        };
+        if seen.contains(cur) {
+            return false;
+        }
+        seen.push(cur.clone());
+        if let Some(parts) = constraint_tuple_parts(cur) {
+            return parts.iter().any(|part| self.has_unsatisfiable_closure(part, depth + 1, seen));
+        }
+        if self.env.families.contains_key(&cur.class) {
+            return self
+                .constraint_family_parts(&cur.class, &cur.args)
+                .is_some_and(|parts| parts.iter().any(|part| self.has_unsatisfiable_closure(part, depth + 1, seen)));
+        }
+        let Some(info) = self.class(&cur.class) else { return false };
+        if info.supers.is_empty() {
+            return false;
+        }
+        let args: Vec<Ty> = cur.args.iter().map(|a| self.metas.zonk(a)).collect();
+        info.supers.iter().any(|sup| {
+            let sup_pred = super::types::subst_gen_pred(sup, &args);
+            self.has_unsatisfiable_closure(&sup_pred, depth + 1, seen)
+        })
     }
 
     fn search_unsatisfiable_closure(&self, have: &Pred, ev: &Core, depth: usize) -> Option<(String, Core)> {
@@ -3686,26 +3768,28 @@ impl Checker {
     /// Whether a given (or any of its superclasses) could become equal to `want` once the
     /// unknowns of both are known.
     fn given_could_match(&self, want: &Pred) -> bool {
-        fn go(tc: &Checker, have: &Pred, want: &Pred, depth: usize) -> bool {
+        fn go(tc: &Checker, have: &Pred, want: &Pred, depth: usize, seen: &mut Vec<Pred>) -> bool {
             if tc.pred_could_unify(have, want) {
                 return true;
             }
-            if depth >= 8 {
+            if depth >= 8 || seen.contains(have) {
                 return false;
             }
+            seen.push(have.clone());
             let Some(info) = tc.class(&have.class) else { return false };
             for sup in &info.supers {
                 if sup.class == QUANTIFIED_CLASS {
                     continue;
                 }
                 let sp = super::types::subst_gen_pred(sup, &have.args);
-                if go(tc, &sp, want, depth + 1) {
+                if go(tc, &sp, want, depth + 1, seen) {
                     return true;
                 }
             }
             false
         }
-        self.givens.iter().any(|g| go(self, &g.pred, want, 0))
+        let mut seen = Vec::new();
+        self.givens.iter().any(|g| go(self, &g.pred, want, 0, &mut seen))
     }
 
     fn could_unify(&self, a: &Ty, b: &Ty) -> bool {
