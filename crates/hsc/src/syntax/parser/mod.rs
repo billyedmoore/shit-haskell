@@ -1334,12 +1334,13 @@ fn pat_loc(p: &Pat) -> Loc {
         | Pat::Or(_, l)
         | Pat::OpChain(_, l)
         | Pat::Splice(_, l)
-        | Pat::TyArg(_, l) => *l,
+        | Pat::TyArg(_, l)
+        | Pat::EmbType(_, l) => *l,
     }
 }
 
 fn make_strict_pat(p: &mut Pat) {
-    if matches!(p, Pat::Lazy(..) | Pat::Bang(..) | Pat::TyArg(..) | Pat::Splice(..)) {
+    if matches!(p, Pat::Lazy(..) | Pat::Bang(..) | Pat::TyArg(..) | Pat::EmbType(..) | Pat::Splice(..)) {
         return;
     }
     let loc = pat_loc(p);
@@ -1376,7 +1377,7 @@ fn strict_pat_exprs(p: &mut Pat) {
             }
         }
         Pat::Splice(e, _) => strict_expr(e),
-        Pat::Var(..) | Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::TyArg(..) => {}
+        Pat::Var(..) | Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::TyArg(..) | Pat::EmbType(..) => {}
     }
 }
 
@@ -1604,7 +1605,8 @@ fn strict_expr(e: &mut Expr) {
         | Expr::Var(..)
         | Expr::Con(..)
         | Expr::Lit(..)
-        | Expr::Wild(_) => {}
+        | Expr::Wild(_)
+        | Expr::EmbType(..) => {}
     }
 }
 

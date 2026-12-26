@@ -859,7 +859,7 @@ impl UsedVars {
             Expr::Quote(..) | Expr::QuoteType(..) | Expr::QuotePat(..) | Expr::QuoteDecls(..) | Expr::NameQuote(..) | Expr::Splice(..) => {
                 self.all = true;
             }
-            Expr::IPVar(..) | Expr::Con(..) | Expr::Lit(..) | Expr::Wild(_) => {}
+            Expr::IPVar(..) | Expr::Con(..) | Expr::Lit(..) | Expr::Wild(_) | Expr::EmbType(..) => {}
         }
     }
 
@@ -894,7 +894,7 @@ impl UsedVars {
             Pat::Splice(..) => {
                 self.all = true;
             }
-            Pat::Var(..) | Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::TyArg(..) => {}
+            Pat::Var(..) | Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::TyArg(..) | Pat::EmbType(..) => {}
         }
     }
 

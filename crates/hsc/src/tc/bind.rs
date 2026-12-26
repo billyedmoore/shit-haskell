@@ -2192,6 +2192,7 @@ fn collect_expr(e: &Expr, out: &mut HashSet<String>) {
                 }
             }
         }
+        Expr::EmbType(..) => {}
     }
 }
 

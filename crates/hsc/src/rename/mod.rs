@@ -3851,6 +3851,7 @@ impl<'a> Renamer<'a> {
                 }
                 Expr::TyApp(Box::new(self.expr(*e)?), self.ty(t)?, loc)
             }
+            Expr::EmbType(t, loc) => Expr::EmbType(self.ty(t)?, loc),
             Expr::OpChain(items, loc) => self.op_chain(items, loc)?,
             Expr::Lam(pats, body, loc) => {
                 let depth = self.locals.len();
@@ -4407,6 +4408,11 @@ impl<'a> Renamer<'a> {
                 let t = self.ty(t)?;
                 t.extend_variable_scope(&mut self.scoped_tyvars);
                 Pat::TyArg(t, loc)
+            }
+            Pat::EmbType(t, loc) => {
+                let t = self.ty(t)?;
+                t.extend_variable_scope(&mut self.scoped_tyvars);
+                Pat::EmbType(t, loc)
             }
             Pat::OpChain(items, loc) => {
                 let mut toks: Vec<Tk<Pat, QName>> = Vec::with_capacity(items.len());
@@ -5363,7 +5369,7 @@ pub fn pat_vars(p: &Pat) -> Vec<(String, Loc)> {
 fn collect_pat_vars(p: &Pat, out: &mut Vec<(String, Loc)>) {
     match p {
         Pat::Var(v, l) => out.push((v.clone(), *l)),
-        Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::Splice(..) | Pat::View(..) | Pat::TyArg(..) => {
+        Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::Splice(..) | Pat::View(..) | Pat::TyArg(..) | Pat::EmbType(..) => {
             if let Pat::View(_, inner, _) = p {
                 collect_pat_vars(inner, out);
             }
@@ -5583,7 +5589,7 @@ fn pat_to_expr(p: &Pat) -> Option<Expr> {
             dotdot: *dotdot,
             loc: *loc,
         },
-        Pat::Wild(_) | Pat::As(..) | Pat::View(..) | Pat::Or(..) | Pat::TyArg(..) => return None,
+        Pat::Wild(_) | Pat::As(..) | Pat::View(..) | Pat::Or(..) | Pat::TyArg(..) | Pat::EmbType(..) => return None,
     })
 }
 
@@ -5617,7 +5623,7 @@ fn subst_pat(p: &Pat, params: &[String], args: &[Pat]) -> Pat {
             Some(i) => args[i].clone(),
             None => Pat::Var(v.clone(), *loc),
         },
-        Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::OpChain(..) | Pat::Splice(..) | Pat::TyArg(..) => p.clone(),
+        Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::OpChain(..) | Pat::Splice(..) | Pat::TyArg(..) | Pat::EmbType(..) => p.clone(),
         Pat::Con(q, ps, loc) => Pat::Con(q.clone(), ps.iter().map(s).collect(), *loc),
         Pat::Rec { con, fields, dotdot, loc } => Pat::Rec {
             con: con.clone(),

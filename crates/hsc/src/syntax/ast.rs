@@ -454,6 +454,8 @@ pub enum Expr {
     Splice(bool, Box<Expr>, Loc),
     /// QualifiedDo: `M.do { ... }` or `M.mdo { ... }`.
     QDo(String, Vec<Stmt>, Loc),
+    /// ExplicitNamespaces / RequiredTypeArguments: `(type T)` in expression position.
+    EmbType(Type, Loc),
 }
 
 impl Expr {
@@ -474,6 +476,7 @@ impl Expr {
             | Expr::LamCase(_, l)
             | Expr::Do(_, l)
             | Expr::QDo(_, _, l)
+            | Expr::EmbType(_, l)
             | Expr::Tuple(_, l)
             | Expr::List(_, l)
             | Expr::ListComp(_, _, l)
@@ -534,6 +537,8 @@ pub enum Pat {
     /// An invisible type binder `@a` / `@(a :: k)` / `@_` (TypeAbstractions) or
     /// type argument `@T` in a constructor pattern (TypeApplications).
     TyArg(Type, Loc),
+    /// ExplicitNamespaces / RequiredTypeArguments: `(type t)` visible type binder in a pattern.
+    EmbType(Type, Loc),
 }
 
 #[derive(Clone, Debug, PartialEq)]

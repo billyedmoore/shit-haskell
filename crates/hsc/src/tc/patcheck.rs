@@ -1112,7 +1112,7 @@ impl<'a> PatChecker<'a> {
                     MPat::Opaque
                 }
             }
-            Pat::TyArg(..) => MPat::Wild,
+            Pat::TyArg(..) | Pat::EmbType(..) => MPat::Wild,
             Pat::OpChain(..) | Pat::Splice(..) => MPat::Opaque,
         }
     }
@@ -1874,7 +1874,7 @@ fn is_gadt_tycon(checker: &Checker, tc_name: &str) -> bool {
 
 fn is_irrefutable_pat(checker: &Checker, pat: &Pat) -> bool {
     match pat {
-        Pat::Var(..) | Pat::Wild(_) | Pat::Lazy(..) | Pat::TyArg(..) => true,
+        Pat::Var(..) | Pat::Wild(_) | Pat::Lazy(..) | Pat::TyArg(..) | Pat::EmbType(..) => true,
         Pat::As(_, sub, _)
         | Pat::Bang(sub, _)
         | Pat::Sig(sub, _, _)

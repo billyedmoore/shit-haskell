@@ -720,7 +720,7 @@ fn push_pat_vars(p: &Pat, out: &mut Vec<String>, record_fields: Option<&RecordFi
                 }
             }
         }
-        Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::Splice(..) | Pat::TyArg(..) => {}
+        Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::Splice(..) | Pat::TyArg(..) | Pat::EmbType(..) => {}
     }
 }
 
@@ -949,7 +949,7 @@ fn collect_pat_refs(p: &Pat, out: &mut Vec<(QName, bool)>) {
             }
         }
         Pat::Splice(e, _) => collect_expr_refs(e, out),
-        Pat::TyArg(t, _) => collect_type_refs(t, out),
+        Pat::TyArg(t, _) | Pat::EmbType(t, _) => collect_type_refs(t, out),
         Pat::Var(..) | Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) => {}
     }
 }
@@ -1353,7 +1353,7 @@ fn walk_pat(
             walk_pat(x, locals, rf, f);
             walk_type(ty, locals, rf, f);
         }
-        Pat::TyArg(ty, _) => walk_type(ty, locals, rf, f),
+        Pat::TyArg(ty, _) | Pat::EmbType(ty, _) => walk_type(ty, locals, rf, f),
         Pat::View(e, x, _) => {
             walk_expr_with(e, locals, rf, f);
             walk_pat(x, locals, rf, f);

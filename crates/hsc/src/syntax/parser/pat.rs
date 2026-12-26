@@ -167,6 +167,7 @@ impl Parser {
                 }
                 Pat::Sig(Box::new(self.expr_to_pat(*inner)?), ty, loc)
             }
+            Expr::EmbType(ty, loc) => Pat::EmbType(ty, loc),
             Expr::RecCon {
                 con,
                 fields,

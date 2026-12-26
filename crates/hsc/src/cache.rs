@@ -366,7 +366,7 @@ bin_enum!(Pat {
     0 => Var(a, b), 1 => Wild(a), 2 => Lit(a, b), 3 => NegLit(a, b), 4 => Con(a, b, c),
     5 => Rec { con, fields, dotdot, loc }, 6 => Tuple(a, b), 7 => List(a, b), 8 => As(a, b, c),
     9 => Lazy(a, b), 10 => Bang(a, b), 11 => Sig(a, b, c), 12 => View(a, b, c), 13 => OpChain(a, b),
-    14 => Splice(a, b), 15 => TyArg(a, b), 16 => Or(a, b),
+    14 => Splice(a, b), 15 => TyArg(a, b), 16 => Or(a, b), 17 => EmbType(a, b),
 });
 bin_enum!(PatOpItem { 0 => Operand(a), 1 => Op(a, b) });
 
@@ -390,6 +390,7 @@ impl Bin for Expr {
             Expr::Sig(a, b, c) => { w.u8(12); a.put(w); b.put(w); c.put(w); }
             Expr::RecCon { con, fields, dotdot, loc } => { w.u8(13); con.put(w); fields.put(w); dotdot.put(w); loc.put(w); }
             Expr::RecUpd(a, b, c) => { w.u8(14); a.put(w); b.put(w); c.put(w); }
+            Expr::EmbType(a, b) => { w.u8(15); a.put(w); b.put(w); }
             _ => w.ok = false,
         }
     }
@@ -410,6 +411,7 @@ impl Bin for Expr {
             12 => Expr::Sig(Bin::get(r)?, Bin::get(r)?, Bin::get(r)?),
             13 => Expr::RecCon { con: Bin::get(r)?, fields: Bin::get(r)?, dotdot: Bin::get(r)?, loc: Bin::get(r)? },
             14 => Expr::RecUpd(Bin::get(r)?, Bin::get(r)?, Bin::get(r)?),
+            15 => Expr::EmbType(Bin::get(r)?, Bin::get(r)?),
             _ => return None,
         })
     }

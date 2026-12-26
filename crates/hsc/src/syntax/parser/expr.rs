@@ -1107,6 +1107,15 @@ impl Parser {
             self.bump();
             return Ok(Expr::Con(QName::unqual("()"), loc));
         }
+        if self.at_kw(Kw::Type) {
+            if !self.exts.is_on("ExplicitNamespaces") {
+                return self.err("The ‘type’ namespace requires ExplicitNamespaces");
+            }
+            self.bump();
+            let t = self.sigtype()?;
+            self.expect_special(')')?;
+            return Ok(Expr::EmbType(t, loc));
+        }
         if self.at_special(',') {
             return self.tuple_rest(vec![None], loc);
         }
@@ -1859,7 +1868,7 @@ fn pat_free_vars(p: &Pat, bound: &std::collections::HashSet<String>, free: &mut 
                 }
             }
         }
-        Pat::Var(..) | Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::TyArg(..) => {}
+        Pat::Var(..) | Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::TyArg(..) | Pat::EmbType(..) => {}
     }
 }
 
@@ -1871,7 +1880,7 @@ fn expr_free_vars(e: &Expr, bound: &std::collections::HashSet<String>, free: &mu
     };
     match e {
         Expr::Var(q, _) => record_q(q, bound, free),
-        Expr::Con(..) | Expr::Lit(..) | Expr::IPVar(..) | Expr::Wild(_) | Expr::NameQuote(..) | Expr::QuoteType(..) => {}
+        Expr::Con(..) | Expr::Lit(..) | Expr::IPVar(..) | Expr::Wild(_) | Expr::NameQuote(..) | Expr::QuoteType(..) | Expr::EmbType(..) => {}
         Expr::App(f, a) => {
             expr_free_vars(f, bound, free);
             expr_free_vars(a, bound, free);

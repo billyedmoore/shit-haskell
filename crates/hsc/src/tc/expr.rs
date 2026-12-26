@@ -1636,6 +1636,7 @@ impl Checker {
                     Ok(inner_ty)
                 }
             }
+            Expr::EmbType(t, _) => self.visible_type_argument(t),
             _ => Err(super::TcError {
                 loc,
                 msg: "Illegal term expression in required type argument".into(),
@@ -2239,6 +2240,10 @@ impl Checker {
             Expr::QDo(_, _, loc) => {
                 self.loc = *loc;
                 self.err("internal: qualified do reached the type checker")
+            }
+            Expr::EmbType(_, loc) => {
+                self.loc = *loc;
+                self.err("Illegal type expression in term position")
             }
         }
     }
@@ -3060,6 +3065,17 @@ impl Checker {
                 }
                 self.bind_vis_ty_arg(inner, sk, seen_ty_binders)
             }
+            Pat::EmbType(t, tloc) => {
+                self.bind_invis_ty_arg(t, *tloc, sk, seen_ty_binders)?;
+                let inner = match t {
+                    Type::Sig(inner, _) => inner.as_ref(),
+                    _ => t,
+                };
+                if let Type::Var(v, _) = inner {
+                    self.visible_ty_binders.push((v.clone(), sk.clone()));
+                }
+                Ok(())
+            }
             _ => self.err("A visible type binder must be a type variable or ‘_’"),
         }
     }
@@ -3531,6 +3547,10 @@ impl Checker {
             Pat::TyArg(_, loc) => {
                 self.loc = *loc;
                 self.err("Illegal invisible type pattern in this position")
+            }
+            Pat::EmbType(_, loc) => {
+                self.loc = *loc;
+                self.err("Illegal visible type pattern in this position")
             }
             Pat::OpChain(..) => self.err("internal: unresolved pattern operator"),
             Pat::Splice(..) => self.err("internal: unexpanded pattern splice"),
