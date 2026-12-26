@@ -2003,8 +2003,9 @@ impl Driver {
             }
         }
         let mut recorded: Option<Vec<(char, String)>> = if replay.is_none() { Some(Vec::new()) } else { None };
-        let groups_end = self.expand_decl_splices(m, exts, path, &mut recorded, replay.as_mut())?;
-        self.expand_expr_splices(m, exts, path, groups_end, Some(&mut recorded), replay.as_mut())?;
+        let mut q_state: Option<crate::th::QVal> = None;
+        let groups_end = self.expand_decl_splices(m, exts, path, &mut recorded, replay.as_mut(), &mut q_state)?;
+        self.expand_expr_splices(m, exts, path, groups_end, Some(&mut recorded), replay.as_mut(), &mut q_state)?;
         if let Some(recs) = recorded {
             if !recs.is_empty() {
                 self.recorded_splices.insert(m.name.clone(), recs);
@@ -2025,6 +2026,7 @@ impl Driver {
         path: &Path,
         recorded: &mut Option<Vec<(char, String)>>,
         mut replay: Option<&mut VecDeque<(char, String)>>,
+        q_state: &mut Option<crate::th::QVal>,
     ) -> Result<usize, String> {
         let allow_th = exts.is_on("TemplateHaskell");
         let allow_qq = exts.is_on("QuasiQuotes");
@@ -2085,7 +2087,7 @@ impl Driver {
             // The declarations before the splice(s) may have expression splices of their own
             // (which may also call `addTopDecls`, shifting the splice index).
             let mut before = Module { decls: m.decls[..i].to_vec(), ..m.clone() };
-            self.expand_expr_splices(&mut before, exts, path, groups_end, Some(recorded), replay.as_deref_mut())?;
+            self.expand_expr_splices(&mut before, exts, path, groups_end, Some(recorded), replay.as_deref_mut(), q_state)?;
             m.decls.splice(..i, before.decls.iter().cloned());
             let i = before.decls.len();
             if let Some(q) = replay.as_deref_mut() {
@@ -2137,8 +2139,10 @@ impl Driver {
             if batch.len() > 1 && skip_batch == 0 {
                 let bodies: Vec<&crate::syntax::ast::Expr> = batch.iter().map(|s| &s.body).collect();
                 if self.quoted_classes(&bodies, &[], "", &[], &[]).is_empty() {
-                    if let Ok((generated, recs)) = self.run_decl_splice_batch(m, &before.decls, &batch, exts, path) {
+                    let mut trial_q = q_state.clone();
+                    if let Ok((generated, recs)) = self.run_decl_splice_batch(m, &before.decls, &batch, exts, path, &mut trial_q) {
                         if !has_duplicate_decl_names(&generated) {
+                            *q_state = trial_q;
                             if let Some(list) = recorded {
                                 if let Some(lines) = recs {
                                     list.extend(lines.into_iter().map(|s| ('D', s)));
@@ -2155,7 +2159,7 @@ impl Driver {
                 }
             }
             skip_batch = skip_batch.saturating_sub(1);
-            let (generated, recs) = self.run_decl_splice_batch(m, &before.decls, &batch[..1], exts, path)?;
+            let (generated, recs) = self.run_decl_splice_batch(m, &before.decls, &batch[..1], exts, path, q_state)?;
             if let Some(list) = recorded {
                 if let Some(lines) = recs {
                     list.extend(lines.into_iter().map(|s| ('D', s)));
@@ -2178,6 +2182,7 @@ impl Driver {
         splices: &[crate::th::Splice],
         exts: &Extensions,
         path: &Path,
+        q_state: &mut Option<crate::th::QVal>,
     ) -> Result<(Vec<Decl>, Option<Vec<String>>), String> {
         // Splices and quasi-quotations inside a declaration splice's body run first, as in GHC
         // (e.g. `share [mkPersist sqlSettings] [persistLowerCase|...|]`): expanding them here
@@ -2204,7 +2209,7 @@ impl Driver {
                     loc: s.loc,
                 });
             }
-            self.expand_expr_splices(&mut tmp, exts, path, before.len(), None, None)?;
+            self.expand_expr_splices(&mut tmp, exts, path, before.len(), None, None, q_state)?;
             let body_end = before.len() + expanded_splices.len();
             if tmp.decls.len() > body_end {
                 extra_top_decls = tmp.decls.split_off(body_end);
@@ -2236,15 +2241,18 @@ impl Driver {
         let saved_env = self.checker.env.clone();
         let saved_kinds = self.checker.kinds.clone();
         let saved_families = self.checker.metas.families.clone();
-        let run = (|| -> Result<(Vec<Decl>, Option<Vec<String>>), String> {
+        let q_in = q_state.clone();
+        let run = (|| -> Result<(Vec<Decl>, Option<Vec<String>>, Option<crate::th::QVal>), String> {
             let mut sex = exts.clone();
             sex.safe_mode = crate::syntax::extensions::SafeMode::None;
             self.compile_module(smod, sex, path, None, None)?;
             let pre = self.reify_values(&m.name, exts, path, first)?;
             let pre_io = pre.as_ref().map(|p| format!("{p}IO"));
-            match crate::th::run_decl_splices(&self.binds, &|b| self.program_c_code(b, &[]), &m.name, locs.clone(), pre) {
+            match crate::th::run_decl_splices(&self.binds, &|b| self.program_c_code(b, &[]), &m.name, locs.clone(), pre, q_in.clone()) {
                 Err(e) if e == crate::th::SPLICE_BUDGET => {
-                    self.native_splices(&m.name, expanded_splices.len(), pre_io).and_then(|out| crate::th::native_decs(&out, locs))
+                    self.native_splices(&m.name, expanded_splices.len(), pre_io)
+                        .and_then(|out| crate::th::native_decs(&out, locs))
+                        .map(|(ds, recs)| (ds, recs, q_in))
                 }
                 r => r,
             }
@@ -2258,7 +2266,8 @@ impl Driver {
         self.checker.metas.families = saved_families;
         self.binds.truncate(mark);
         self.remove_iface(&m.name);
-        let (mut generated, mut recs) = run?;
+        let (mut generated, mut recs, next_q) = run?;
+        *q_state = next_q;
         if !extra_top_decls.is_empty() {
             generated.extend(extra_top_decls);
             recs = None;
@@ -3447,6 +3456,7 @@ impl Driver {
         groups_end: usize,
         mut recorded: Option<&mut Option<Vec<(char, String)>>>,
         replay: Option<&mut VecDeque<(char, String)>>,
+        q_state: &mut Option<crate::th::QVal>,
     ) -> Result<(), String> {
         let allow_th = exts.is_on("TemplateHaskell");
         if !(allow_th || exts.is_on("QuasiQuotes")) || !crate::th::has_splices(m, allow_th) {
@@ -3523,7 +3533,7 @@ impl Driver {
         // Splices and quasi-quotations inside a splice's body run first, as in GHC (path's
         // `$(TH.lift ([OsPath.pstr|.|] <> ..))`).
         if crate::th::has_splices(&smod, allow_th) {
-            self.expand_expr_splices(&mut smod, exts, path, earlier_len, None, None)?;
+            self.expand_expr_splices(&mut smod, exts, path, earlier_len, None, None, q_state)?;
         }
         let user_module = self.checker.user_module;
         let mark = self.binds.len();
@@ -3536,7 +3546,8 @@ impl Driver {
             &m.decls[groups_end..],
             exts,
         );
-        let results = (|| -> Result<(Vec<crate::th::SpliceResult>, Vec<Decl>, Option<Vec<String>>), String> {
+        let q_in = q_state.clone();
+        let results = (|| -> Result<(Vec<crate::th::SpliceResult>, Vec<Decl>, Option<Vec<String>>, Option<crate::th::QVal>), String> {
             let mut sex = exts.clone();
             sex.safe_mode = crate::syntax::extensions::SafeMode::None;
             let prev_host_scope = self.host_quote_scope.replace(host_scope);
@@ -3548,10 +3559,12 @@ impl Driver {
                 eprintln!("splices compiled: {:?}", t0.elapsed());
             }
             let pre_io = pre.as_ref().map(|p| format!("{p}IO"));
-            match crate::th::run_splices(&self.binds, &|b| self.program_c_code(b, &[]), &name, kinds.clone(), locs.clone(), pre) {
+            match crate::th::run_splices(&self.binds, &|b| self.program_c_code(b, &[]), &name, kinds.clone(), locs.clone(), pre, q_in.clone()) {
                 // Too costly for the interpreter: the splices run as a native program.
                 Err(e) if e == crate::th::SPLICE_BUDGET => {
-                    self.native_splices(&name, splices.len(), pre_io).and_then(|out| crate::th::native_results(&out, &kinds, locs))
+                    self.native_splices(&name, splices.len(), pre_io)
+                        .and_then(|out| crate::th::native_results(&out, &kinds, locs))
+                        .map(|(rs, ds, recs)| (rs, ds, recs, q_in))
                 }
                 r => r,
             }
@@ -3568,7 +3581,8 @@ impl Driver {
         } else {
             self.remove_iface(&m.name);
         }
-        let (results, added_top_decls, recs) = results?;
+        let (results, added_top_decls, recs, next_q) = results?;
+        *q_state = next_q;
         if let Some(slot) = recorded.as_deref_mut() {
             if let Some(list) = slot {
                 if let Some(lines) = recs {
@@ -3652,6 +3666,7 @@ impl Driver {
         self.checker.poly_kinds = exts.is_on("PolyKinds");
         self.checker.cusks = exts.is_on("CUSKs");
         self.checker.linear_types = exts.is_on("LinearTypes");
+        self.checker.allow_ambiguous_types = exts.is_on("AllowAmbiguousTypes");
         self.checker.warning_options = exts.warnings.clone();
         self.checker.suppress_pat_warnings = source.is_none();
         self.checker.th_splice_locs = if source.is_some() {

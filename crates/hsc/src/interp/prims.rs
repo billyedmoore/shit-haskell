@@ -139,6 +139,14 @@ fn call_named(rt: &Runtime, name: &str, args: &[Cell]) -> RR {
                 crate::ccall::is_interruptible(name),
             );
         }
+        if let Some(cb_io) = crate::ccall::parse_wrapper(sym) {
+            return super::ffi::make_wrapper(rt, sig, ret, cb_io, &args[0]);
+        }
+        if sym == "freeHaskellFunctionPtr" {
+            if let Some(r) = super::ffi::call(rt, sym, args) {
+                return r;
+            }
+        }
         // A safe call of a C function goes to C (other threads run meanwhile).
         if crate::ccall::is_safe(name) {
             if let Some(f) = crate::ccall::resolve(name) {

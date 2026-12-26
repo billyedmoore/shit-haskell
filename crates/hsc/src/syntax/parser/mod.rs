@@ -95,6 +95,10 @@ pub struct Parser {
     in_unboxed: usize,
     /// Inside a `type data` declaration, where strictness/laziness field annotations are forbidden.
     in_type_data: bool,
+    /// Inside a `newtype` declaration, where `StrictData` does not apply and `~` is forbidden.
+    in_newtype: bool,
+    /// Strictness/laziness marks recorded while parsing a positional GADT constructor signature.
+    gadt_strict_marks: Option<Vec<(Loc, bool)>>,
 }
 
 pub fn parse_module(toks: Vec<Token>, exts: Extensions) -> PResult<Module> {
@@ -114,10 +118,13 @@ pub(super) fn parse_module_with_warnings(
         erased_types: Vec::new(),
         captured_kind_arguments: None,
         kind_signature_requirements: Vec::new(),
-        static_count: 0, tlc_stop: false, in_unboxed: 0, in_type_data: false,
+        static_count: 0, tlc_stop: false, in_unboxed: 0, in_type_data: false, in_newtype: false, gadt_strict_marks: None,
     };
     let mut m = p.module()?;
     mark_gadt_infix(&mut m);
+    if p.exts.is_on("Strict") {
+        apply_strict_extension(&mut m.decls);
+    }
     Ok((m, p.exts.syntax_warnings))
 }
 
@@ -437,7 +444,7 @@ fn parse_rule(mut toks: Vec<Token>, exts: &Extensions) -> PResult<crate::syntax:
                         ty_toks.push(eof_after(&bs[close]));
                         let mut tp = Parser {
                             toks: ty_toks, pos: 0, ctx: Vec::new(), semi_done: None, exts: exts.clone(),
-                            kind_annotations: Vec::new(), erased_types: Vec::new(), captured_kind_arguments: None, kind_signature_requirements: Vec::new(), static_count: 0, tlc_stop: false, in_unboxed: 0, in_type_data: false,
+                            kind_annotations: Vec::new(), erased_types: Vec::new(), captured_kind_arguments: None, kind_signature_requirements: Vec::new(), static_count: 0, tlc_stop: false, in_unboxed: 0, in_type_data: false, in_newtype: false, gadt_strict_marks: None,
                         };
                         let t = tp.sigtype()?;
                         if !tp.at_eof() {
@@ -462,7 +469,7 @@ fn parse_rule(mut toks: Vec<Token>, exts: &Extensions) -> PResult<crate::syntax:
         ts.push(eof_after(&last));
         let mut ep = Parser {
             toks: ts, pos: 0, ctx: Vec::new(), semi_done: None, exts: exts.clone(),
-            kind_annotations: Vec::new(), erased_types: Vec::new(), captured_kind_arguments: None, kind_signature_requirements: Vec::new(), static_count: 0, tlc_stop: false, in_unboxed: 0, in_type_data: false,
+            kind_annotations: Vec::new(), erased_types: Vec::new(), captured_kind_arguments: None, kind_signature_requirements: Vec::new(), static_count: 0, tlc_stop: false, in_unboxed: 0, in_type_data: false, in_newtype: false, gadt_strict_marks: None,
         };
         let e = ep.expr()?;
         if !ep.at_eof() {
@@ -973,6 +980,7 @@ impl Parser {
             rules: Vec::new(),
             has_rules: false,
             inlines: Vec::new(),
+            visible_cons: None,
         })
     }
 
@@ -1298,3 +1306,297 @@ pub fn group_binds(decls: Vec<Decl>) -> Vec<Decl> {
     }
     out
 }
+
+/// Implements the `Strict` language extension: makes function/lambda/case/do-bind
+/// patterns and local `let`/`where` pattern bindings strict by default unless
+/// opted out with `~` (`Pat::Lazy`). Top-level bindings stay lazy (matching GHC).
+fn apply_strict_extension(decls: &mut [Decl]) {
+    strict_decls(decls, false);
+}
+
+fn pat_loc(p: &Pat) -> Loc {
+    match p {
+        Pat::Var(_, l)
+        | Pat::Wild(l)
+        | Pat::Lit(_, l)
+        | Pat::NegLit(_, l)
+        | Pat::Con(_, _, l)
+        | Pat::Rec { loc: l, .. }
+        | Pat::Tuple(_, l)
+        | Pat::List(_, l)
+        | Pat::As(_, _, l)
+        | Pat::Lazy(_, l)
+        | Pat::Bang(_, l)
+        | Pat::Sig(_, _, l)
+        | Pat::View(_, _, l)
+        | Pat::OpChain(_, l)
+        | Pat::Splice(_, l)
+        | Pat::TyArg(_, l) => *l,
+    }
+}
+
+fn make_strict_pat(p: &mut Pat) {
+    if matches!(p, Pat::Lazy(..) | Pat::Bang(..) | Pat::TyArg(..) | Pat::Splice(..)) {
+        return;
+    }
+    let loc = pat_loc(p);
+    let inner = std::mem::replace(p, Pat::Wild(loc));
+    *p = Pat::Bang(Box::new(inner), loc);
+}
+
+fn strict_pat_exprs(p: &mut Pat) {
+    match p {
+        Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) => {
+            for sub in ps {
+                strict_pat_exprs(sub);
+            }
+        }
+        Pat::Rec { fields, .. } => {
+            for (_, sub) in fields {
+                if let Some(sub) = sub {
+                    strict_pat_exprs(sub);
+                }
+            }
+        }
+        Pat::As(_, sub, _) | Pat::Lazy(sub, _) | Pat::Bang(sub, _) | Pat::Sig(sub, _, _) => {
+            strict_pat_exprs(sub);
+        }
+        Pat::View(e, sub, _) => {
+            strict_expr(e);
+            strict_pat_exprs(sub);
+        }
+        Pat::OpChain(items, _) => {
+            for it in items {
+                if let PatOpItem::Operand(sub) = it {
+                    strict_pat_exprs(sub);
+                }
+            }
+        }
+        Pat::Splice(e, _) => strict_expr(e),
+        Pat::Var(..) | Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::TyArg(..) => {}
+    }
+}
+
+fn type_is_poly(t: &Type) -> bool {
+    match t {
+        Type::Var(..) | Type::Forall { .. } | Type::Qual(..) => true,
+        Type::App(a, b) | Type::Fun(a, b) | Type::Sig(a, b) => type_is_poly(a) || type_is_poly(b),
+        Type::MultFun(m, a, b) => type_is_poly(m) || type_is_poly(a) || type_is_poly(b),
+        Type::List(e, _) => type_is_poly(e),
+        Type::Tuple(ts, _) => ts.iter().any(type_is_poly),
+        Type::OpChain(items, _) => items.iter().any(|it| match it {
+            TypeOpItem::Operand(x) => type_is_poly(x),
+            TypeOpItem::Op(..) => false,
+        }),
+        Type::Con(..) | Type::Lit(..) | Type::Wild(_) | Type::Splice(..) => false,
+    }
+}
+
+fn strict_decls(decls: &mut [Decl], is_local: bool) {
+    let poly_signed: std::collections::HashSet<String> = if is_local {
+        decls
+            .iter()
+            .filter_map(|d| match d {
+                Decl::Sig { names, ty, .. } if type_is_poly(ty) => Some(names.iter().cloned()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+
+    for d in decls.iter_mut() {
+        strict_decl(d, is_local, &poly_signed);
+    }
+}
+
+fn strict_decl(d: &mut Decl, is_local: bool, poly_signed: &std::collections::HashSet<String>) {
+    match d {
+        Decl::Fun { name, clauses, loc } => {
+            for c in clauses.iter_mut() {
+                for p in &mut c.pats {
+                    strict_pat_exprs(p);
+                    make_strict_pat(p);
+                }
+                strict_rhs(&mut c.rhs);
+            }
+            if is_local
+                && clauses.len() == 1
+                && clauses[0].pats.is_empty()
+                && !poly_signed.contains(name.as_str())
+            {
+                let loc = *loc;
+                let name = std::mem::take(name);
+                let rhs = std::mem::replace(
+                    &mut clauses[0].rhs,
+                    Rhs { body: Body::Plain(Expr::Wild(loc)), wheres: Vec::new() },
+                );
+                *d = Decl::PatBind {
+                    pat: Pat::Bang(Box::new(Pat::Var(name, loc)), loc),
+                    rhs,
+                    loc,
+                };
+            }
+        }
+        Decl::PatBind { pat, rhs, .. } => {
+            strict_pat_exprs(pat);
+            if is_local {
+                make_strict_pat(pat);
+            }
+            strict_rhs(rhs);
+        }
+        Decl::MultBind { decl, .. } => strict_decl(decl, is_local, poly_signed),
+        Decl::IPBind { expr, .. } => strict_expr(expr),
+        Decl::Class(cd) => strict_decls(&mut cd.decls, false),
+        Decl::Instance(id) => strict_decls(&mut id.decls, false),
+        Decl::PatSyn { pat, dir, .. } => {
+            strict_pat_exprs(pat);
+            if let PatSynDir::Explicit(ds) = dir {
+                strict_decls(ds, false);
+            }
+        }
+        Decl::Many(ds) => strict_decls(ds, is_local),
+        _ => {}
+    }
+}
+
+fn strict_rhs(rhs: &mut Rhs) {
+    match &mut rhs.body {
+        Body::Plain(e) => strict_expr(e),
+        Body::Guarded(alts) => {
+            for (gs, e) in alts {
+                strict_stmts(gs);
+                strict_expr(e);
+            }
+        }
+    }
+    strict_decls(&mut rhs.wheres, true);
+}
+
+fn strict_stmts(stmts: &mut [Stmt]) {
+    for s in stmts {
+        match s {
+            Stmt::Bind { pat, expr, .. } => {
+                strict_pat_exprs(pat);
+                make_strict_pat(pat);
+                strict_expr(expr);
+            }
+            Stmt::Let { decls, .. } => strict_decls(decls, true),
+            Stmt::Expr { expr, .. } => strict_expr(expr),
+        }
+    }
+}
+
+fn strict_expr(e: &mut Expr) {
+    match e {
+        Expr::App(a, b) | Expr::ViewPat(a, b, _) => {
+            strict_expr(a);
+            strict_expr(b);
+        }
+        Expr::TyApp(a, _, _)
+        | Expr::Sig(a, _, _)
+        | Expr::AsPat(_, a, _)
+        | Expr::LazyPat(a, _)
+        | Expr::BangPat(a, _)
+        | Expr::LeftSection(a, _, _)
+        | Expr::RightSection(_, a, _)
+        | Expr::Splice(_, a, _) => strict_expr(a),
+        Expr::OpChain(items, _) => {
+            for it in items {
+                if let OpItem::Operand(x) = it {
+                    strict_expr(x);
+                }
+            }
+        }
+        Expr::Lam(pats, body, _) => {
+            for p in pats {
+                strict_pat_exprs(p);
+                make_strict_pat(p);
+            }
+            strict_expr(body);
+        }
+        Expr::Let(decls, body, _) => {
+            strict_decls(decls, true);
+            strict_expr(body);
+        }
+        Expr::If(c, t, f, _) => {
+            strict_expr(c);
+            strict_expr(t);
+            strict_expr(f);
+        }
+        Expr::MultiIf(alts, _) => {
+            for (gs, body) in alts {
+                strict_stmts(gs);
+                strict_expr(body);
+            }
+        }
+        Expr::Case(scrut, alts, _) => {
+            strict_expr(scrut);
+            for a in alts {
+                strict_pat_exprs(&mut a.pat);
+                make_strict_pat(&mut a.pat);
+                strict_rhs(&mut a.rhs);
+            }
+        }
+        Expr::LamCase(alts, _) => {
+            for a in alts {
+                strict_pat_exprs(&mut a.pat);
+                make_strict_pat(&mut a.pat);
+                strict_rhs(&mut a.rhs);
+            }
+        }
+        Expr::Do(stmts, _) | Expr::QDo(_, stmts, _) => strict_stmts(stmts),
+        Expr::Tuple(xs, _) => {
+            for x in xs.iter_mut().flatten() {
+                strict_expr(x);
+            }
+        }
+        Expr::List(xs, _) => {
+            for x in xs {
+                strict_expr(x);
+            }
+        }
+        Expr::ArithSeq { from, then, to, .. } => {
+            strict_expr(from);
+            if let Some(t) = then {
+                strict_expr(t);
+            }
+            if let Some(t) = to {
+                strict_expr(t);
+            }
+        }
+        Expr::ListComp(body, branches, _) => {
+            strict_expr(body);
+            for b in branches {
+                strict_stmts(b);
+            }
+        }
+        Expr::RecCon { fields, .. } => {
+            for (_, v) in fields {
+                if let Some(v) = v {
+                    strict_expr(v);
+                }
+            }
+        }
+        Expr::RecUpd(r, fields, _) => {
+            strict_expr(r);
+            for (_, v) in fields {
+                if let Some(v) = v {
+                    strict_expr(v);
+                }
+            }
+        }
+        Expr::Quote(..)
+        | Expr::QuoteType(..)
+        | Expr::QuotePat(..)
+        | Expr::QuoteDecls(..)
+        | Expr::NameQuote(..)
+        | Expr::IPVar(..)
+        | Expr::Var(..)
+        | Expr::Con(..)
+        | Expr::Lit(..)
+        | Expr::Wild(_) => {}
+    }
+}
+

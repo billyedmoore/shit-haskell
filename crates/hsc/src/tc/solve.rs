@@ -1415,6 +1415,20 @@ impl Checker {
                     binds.push((w.ev.clone(), ev));
                     continue;
                 }
+                if pred.class == "TypeError" || pred.class.ends_with(".TypeError") {
+                    if self.has_insoluble_given() {
+                        binds.push((w.ev.clone(), Core::Fail("TypeError".into())));
+                        continue;
+                    }
+                    if keep_unsolved {
+                        residual.push(Wanted { pred, ..w });
+                        continue;
+                    }
+                    let msg = format!("Custom type error: {}", self.show_pred(&pred));
+                    errs.push(super::TcError { loc: w.loc, msg });
+                    binds.push((w.ev.clone(), Core::Fail("TypeError".into())));
+                    continue;
+                }
                 if keep_unsolved {
                     residual.push(Wanted { pred, ..w });
                     continue;
@@ -4425,7 +4439,7 @@ impl Checker {
         role
     }
 
-    fn infer_tycon_param_role(
+    pub(super) fn infer_tycon_param_role(
         &self,
         tycon: &str,
         idx: usize,
@@ -4556,6 +4570,11 @@ impl Checker {
         let (head, args) = t.split_apps();
         let Ty::Con(name) = head else { return None };
         let con = self.env.tycons.get(name)?.cons.first()?;
+        if let Some(vis) = &self.visible_cons {
+            if !vis.contains(con) {
+                return None;
+            }
+        }
         let d = self.env.datacons.get(con)?;
         if !d.newtype || !d.scheme.preds.is_empty() {
             return None;

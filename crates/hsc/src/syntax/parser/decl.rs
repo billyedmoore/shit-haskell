@@ -643,6 +643,17 @@ impl Parser {
 
     /// The constructors and deriving clauses of a data declaration whose head is parsed.
     fn data_body(
+        &mut self, newtype: bool, context: Vec<Type>, name: String, tyvars: Vec<TyVarBind>,
+        kind: Option<Type>, erased_kind_variables: Vec<String>, loc: Loc,
+    ) -> PResult<Decl> {
+        let prev = self.in_newtype;
+        self.in_newtype = newtype;
+        let res = self.data_body_inner(newtype, context, name, tyvars, kind, erased_kind_variables, loc);
+        self.in_newtype = prev;
+        res
+    }
+
+    fn data_body_inner(
         &mut self, newtype: bool, context: Vec<Type>, name: String, mut tyvars: Vec<TyVarBind>,
         kind: Option<Type>, erased_kind_variables: Vec<String>, loc: Loc,
     ) -> PResult<Decl> {
@@ -1405,6 +1416,10 @@ impl Parser {
         }
     }
 
+    fn default_field_strict(&self) -> bool {
+        self.exts.is_on("StrictData") && !self.in_newtype && !self.in_type_data
+    }
+
     fn field_atom(&mut self) -> PResult<Field> {
         if self.at_varsym("!") {
             self.bump();
@@ -1418,6 +1433,9 @@ impl Parser {
             if self.in_type_data {
                 return self.err("Illegal laziness annotation in ‘type data’ declaration");
             }
+            if self.in_newtype {
+                return self.err("A newtype constructor must not have a strictness annotation");
+            }
             if !self.exts.is_on("StrictData") {
                 return self.err("Lazy field annotations (~) require StrictData");
             }
@@ -1428,9 +1446,10 @@ impl Parser {
                 mult: None,
             });
         }
+        let strict = self.default_field_strict();
         Ok(Field {
             ty: self.atype()?,
-            strict: false,
+            strict,
             mult: None,
         })
     }
@@ -1450,14 +1469,23 @@ impl Parser {
             if self.in_type_data {
                 return self.err("Illegal laziness annotation in ‘type data’ declaration");
             }
+            if self.in_newtype {
+                return self.err("A newtype constructor must not have a strictness annotation");
+            }
             if !self.exts.is_on("StrictData") {
                 return self.err("Lazy field annotations (~) require StrictData");
             }
             self.bump();
+            return Ok(Field {
+                ty: self.sigtype()?,
+                strict: false,
+                mult: None,
+            });
         }
+        let strict = self.default_field_strict();
         Ok(Field {
             ty: self.sigtype()?,
-            strict: false,
+            strict,
             mult: None,
         })
     }
@@ -1526,21 +1554,27 @@ impl Parser {
                     }
                 }
                 self.expect_res(ROp::DColon)?;
-                let strict = self.at_varsym("!");
-                if strict {
+                let strict = if self.at_varsym("!") {
                     if self.in_type_data {
                         return self.err("Illegal strictness annotation in ‘type data’ declaration");
                     }
                     self.bump();
+                    true
                 } else if self.at_res(ROp::Tilde) {
                     if self.in_type_data {
                         return self.err("Illegal laziness annotation in ‘type data’ declaration");
+                    }
+                    if self.in_newtype {
+                        return self.err("A newtype constructor must not have a strictness annotation");
                     }
                     if !self.exts.is_on("StrictData") {
                         return self.err("Lazy field annotations (~) require StrictData");
                     }
                     self.bump();
-                }
+                    false
+                } else {
+                    self.default_field_strict()
+                };
                 let fty = self.sigtype()?;
                 groups.push((fnames, Field { ty: fty, strict, mult: None }));
                 if self.at_special(',') {
@@ -1577,7 +1611,10 @@ impl Parser {
                 .collect());
         }
         let signature_loc = self.loc();
-        let mut ty = self.sigtype()?;
+        let saved_marks = self.gadt_strict_marks.replace(Vec::new());
+        let ty_res = self.sigtype();
+        let strict_marks = std::mem::replace(&mut self.gadt_strict_marks, saved_marks).unwrap_or_default();
+        let mut ty = ty_res?;
         let mut exist = Vec::new();
         let mut gadt_forall = false;
         if let Type::Forall { binders: vars, body, parenthesized, visible: false } = ty {
@@ -1593,14 +1630,24 @@ impl Parser {
             context = ctx;
             ty = *body;
         }
+        let default_strict = self.default_field_strict();
+        let arg_strict = |arg: &Type| {
+            let aloc = arg.loc();
+            strict_marks
+                .iter()
+                .find(|(mloc, _)| *mloc == aloc)
+                .map(|(_, s)| *s)
+                .unwrap_or(default_strict)
+        };
         let mut fields = Vec::new();
         loop {
             match ty {
                 Type::Fun(arg, res) => {
                     let mult_loc = arg.loc();
+                    let strict = arg_strict(&arg);
                     fields.push(Field {
                         ty: *arg,
-                        strict: false,
+                        strict,
                         mult: self.exts.is_on("LinearTypes").then(|| {
                             Type::Con(
                                 QName { qual: Some("%G:GHC.Types".into()), name: "'Many".into() },
@@ -1611,9 +1658,10 @@ impl Parser {
                     ty = *res;
                 }
                 Type::MultFun(mult, arg, res) => {
+                    let strict = arg_strict(&arg);
                     fields.push(Field {
                         ty: *arg,
-                        strict: false,
+                        strict,
                         mult: Some(*mult),
                     });
                     ty = *res;
@@ -1832,7 +1880,7 @@ impl Parser {
         }
         let mut p = Parser {
             toks, pos: 0, ctx: Vec::new(), semi_done: None, exts: self.exts.clone(),
-            kind_annotations: Vec::new(), erased_types: Vec::new(), captured_kind_arguments: None, kind_signature_requirements: Vec::new(), static_count: 0, tlc_stop: false, in_unboxed: 0, in_type_data: false,
+            kind_annotations: Vec::new(), erased_types: Vec::new(), captured_kind_arguments: None, kind_signature_requirements: Vec::new(), static_count: 0, tlc_stop: false, in_unboxed: 0, in_type_data: false, in_newtype: false, gadt_strict_marks: None,
         };
         if p.at_eof() {
             return Ok(Minimal::All(Vec::new()));

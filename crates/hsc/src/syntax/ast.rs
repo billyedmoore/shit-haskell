@@ -70,6 +70,9 @@ pub struct Module {
     pub has_rules: bool,
     /// Its top-level `{-# INLINE #-}` and `{-# NOINLINE #-}` pragmas (optimisations too).
     pub inlines: Vec<InlinePragma>,
+    /// Data constructors (`Mod.Con`) in scope in this module (populated by the renamer);
+    /// used by `Coercible` to enforce abstract newtype visibility.
+    pub visible_cons: Option<std::collections::HashSet<String>>,
 }
 
 /// `{-# INLINE [activation] name #-}` (`inline`), or `NOINLINE` (not `inline`).

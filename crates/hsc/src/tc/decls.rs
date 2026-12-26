@@ -522,6 +522,7 @@ impl Checker {
         self.metas.clear_poisoned();
         self.out.clear();
         self.inferred_unsafe = false;
+        self.visible_cons = m.visible_cons.clone();
         let decls = &m.decls;
 
         // 0. Check synonym cycles, register families and synonyms so kind checking can expand
@@ -760,6 +761,38 @@ impl Checker {
         if !self.undecidable_superclasses {
             if let Err(e) = self.check_superclass_cycles(&class_decls) {
                 self.record_error(e);
+            }
+        }
+        if !self.allow_ambiguous_types && self.user_module && !self.boot {
+            for cd in &class_decls {
+                for d in &cd.decls {
+                    if let Decl::Sig { names, ty, loc } = d {
+                        if super::bind::type_has_wildcard(ty) {
+                            continue;
+                        }
+                        for name in names {
+                            let mkey = format!("{}.{name}", self.module);
+                            if let Some(scheme) = self.env.values.get(&mkey).cloned() {
+                                if let Err(e) = self.check_signature_ambiguity(&scheme, ty, *loc) {
+                                    self.record_error(e);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Validate `type role` annotations against inferred roles: annotations may strengthen
+        // (Phantom -> Representational -> Nominal) but never weaken an inferred role.
+        for d in decls {
+            if let Decl::RoleAnnotation { name, roles, loc } = d {
+                let key = match &name.qual {
+                    Some(m) => format!("{m}.{}", name.name),
+                    None => format!("{}.{}", self.module, name.name),
+                };
+                if let Err(e) = self.check_role_annotation(&key, &name.name, roles, *loc) {
+                    self.record_error(e);
+                }
             }
         }
         // Newtype deriving and standalone deriving, once this module's classes are known.
@@ -1554,6 +1587,16 @@ impl Checker {
                 self.loc = *loc;
                 self.check_signature_scope(ty, &class_scope)?;
                 for name in names {
+                    let mkey = format!("{}.{name}", self.module);
+                    let Some((_, method_scheme)) = methods.iter().find(|(k, _)| *k == mkey) else {
+                        return Err(TcError {
+                            loc: *loc,
+                            msg: format!(
+                                "The default type signature for ‘{name}’ lacks an accompanying binding in class ‘{}’",
+                                cd.name
+                            ),
+                        });
+                    };
                     let mut mtvs = class_vars.clone();
                     let kind_start = mtvs.len();
                     mtvs.extend(class_kind_vars.iter().cloned());
@@ -1568,16 +1611,15 @@ impl Checker {
                             .into_iter()
                             .filter(|&i| i as usize >= fixed_count),
                     );
-                    default_schemes.insert(
-                        format!("{}.{name}", self.module),
-                        Scheme {
-                            nvars: mtvs.len() as u32,
-                            visible,
-                            names: mtvs,
-                            preds,
-                            ty: mty,
-                        },
-                    );
+                    let def_scheme = Scheme {
+                        nvars: mtvs.len() as u32,
+                        visible,
+                        names: mtvs,
+                        preds,
+                        ty: mty,
+                    };
+                    self.check_default_sig_matches(name, fixed_count as u32, method_scheme, &def_scheme, *loc)?;
+                    default_schemes.insert(mkey, def_scheme);
                 }
             }
         }
@@ -1593,6 +1635,78 @@ impl Checker {
             minimal,
         };
         self.add_class_info(info);
+        Ok(())
+    }
+
+    /// Checks that a `default` signature's body type matches the class method's body type
+    /// (modulo alpha-equivalence of method-local quantified variables and type family reduction),
+    /// while permitting a different (typically stronger) context on the default signature.
+    fn check_default_sig_matches(
+        &mut self,
+        method_name: &str,
+        fixed_count: u32,
+        method: &Scheme,
+        default: &Scheme,
+        loc: Loc,
+    ) -> TR<()> {
+        let cp = self.metas.checkpoint();
+        let class_skols: Vec<Ty> = (0..fixed_count)
+            .map(|i| {
+                let n = method.names.get(i as usize).map(String::as_str).unwrap_or("a");
+                self.metas.fresh_skolem(n)
+            })
+            .collect();
+        let check_dir = |tc: &mut Self, poly: &Scheme, target: &Scheme| -> bool {
+            let sub_cp = tc.metas.checkpoint();
+            let mut poly_args = class_skols.clone();
+            for i in fixed_count..poly.nvars {
+                let n = poly.names.get(i as usize).map(String::as_str).unwrap_or("t");
+                poly_args.push(tc.metas.fresh_named(tc.level, n));
+            }
+            let mut target_args = class_skols.clone();
+            for i in fixed_count..target.nvars {
+                let n = target.names.get(i as usize).map(String::as_str).unwrap_or("t");
+                target_args.push(tc.metas.fresh_skolem(n));
+            }
+            let peel = |tc: &mut Self, mut t: Ty, as_skol: bool| -> Ty {
+                loop {
+                    t = tc.normalize(&t);
+                    match t {
+                        Ty::Forall(ids, _, body) => {
+                            let vars: Vec<Ty> = if as_skol {
+                                tc.metas.skolemise_bound(&ids)
+                            } else {
+                                tc.metas.instantiate_bound(&ids, tc.level)
+                            };
+                            t = super::types::subst_bound(&body, &ids, &vars);
+                        }
+                        Ty::Qual(_, body) => {
+                            t = (*body).clone();
+                        }
+                        _ => return t,
+                    }
+                }
+            };
+            let p_ty = subst_gen(&poly.ty, &poly_args);
+            let t_ty = subst_gen(&target.ty, &target_args);
+            let p_norm = peel(tc, p_ty, false);
+            let t_norm = peel(tc, t_ty, true);
+            let ok = tc.metas.unify(&p_norm, &t_norm).is_ok();
+            tc.metas.rollback(sub_cp);
+            ok
+        };
+        let ok = check_dir(self, method, default) && check_dir(self, default, method);
+        self.metas.rollback(cp);
+        if !ok {
+            return Err(TcError {
+                loc,
+                msg: format!(
+                    "The default type signature for ‘{method_name}’ does not match the method's type\n  Method type:  {}\n  Default type: {}",
+                    self.show(&method.ty),
+                    self.show(&default.ty),
+                ),
+            });
+        }
         Ok(())
     }
 
@@ -1933,7 +2047,7 @@ impl Checker {
         }
         let total = arity + usize::from(io);
         let params: Vec<String> = (0..total).map(|_| self.fresh_name("fa")).collect();
-        let args: Vec<Core> = params.iter().map(|p| Core::Var(p.clone())).collect();
+        let mut args: Vec<Core> = params.iter().map(|p| Core::Var(p.clone())).collect();
         // The primitive answers with the raw machine value; a boxed result type (CInt, Word8,
         // ...) wraps it in its one-field constructor, inside the IO pair when there is one.
         let value_ty = if io {
@@ -1947,6 +2061,48 @@ impl Checker {
         // A C call carries its signature, for the runtimes' generic call (`crate::ccall`).
         let prim = if is_prim {
             prim
+        } else if is_wrapper {
+            let cb_ty = norm_body
+                .as_fun()
+                .map(|(cb, _)| self.normalize(cb))
+                .unwrap_or_else(|| Ty::con("Builtin.()"));
+            let mut cb_arg_tys = Vec::new();
+            let mut cb_cur = cb_ty;
+            while let Some((a, r)) = cb_cur.as_fun() {
+                cb_arg_tys.push(a.clone());
+                cb_cur = self.normalize(r);
+            }
+            let cb_io = matches!(cb_cur.split_apps().0, Ty::Con(c) if c == "GHC.Types.IO");
+            let cb_val_ty = if cb_io {
+                cb_cur.split_apps().1.first().map(|t| (*t).clone())
+            } else {
+                Some(cb_cur.clone())
+            };
+            let cb_args_sig: String = cb_arg_tys.iter().map(|a| self.ffi_class(a)).collect();
+            let cb_ret_sig = cb_val_ty.as_ref().map(|v| self.ffi_class(v)).unwrap_or('v');
+            if !args.is_empty() {
+                let cb_params: Vec<String> = (0..cb_arg_tys.len()).map(|_| self.fresh_name("wx")).collect();
+                let mut cb_call = args[0].clone();
+                for (p, a) in cb_params.iter().zip(&cb_arg_tys) {
+                    let arg = match self.ffi_result_kind(a) {
+                        Some(kind) => self.ffi_wrap(kind, Core::Var(p.clone())),
+                        None => Core::Var(p.clone()),
+                    };
+                    cb_call = Core::App(Box::new(cb_call), Box::new(arg));
+                }
+                let mut cb_lams = cb_params;
+                if cb_io {
+                    let s = self.fresh_name("ws");
+                    cb_call = Core::App(Box::new(cb_call), Box::new(Core::Var(s.clone())));
+                    cb_lams.push(s);
+                }
+                for p in cb_lams.iter().rev() {
+                    cb_call = Core::Lam(p.clone(), Box::new(cb_call));
+                }
+                args[0] = cb_call;
+            }
+            let io_flag = if cb_io { "1" } else { "0" };
+            format!("ccall:{cb_args_sig}>{cb_ret_sig}:wrapper:{io_flag}")
         } else {
             let mut arg_tys = Vec::new();
             let mut t = body.clone();
@@ -3527,7 +3683,6 @@ impl Checker {
                         None => self.fresh_derived_dict("Via", &cls_name, &dd.name),
                     };
                     declared.insert(dict.clone(), Some(dd.loc));
-                    let has_supers = self.env.classes.get(&cls_name).is_some_and(|c| !c.supers.is_empty());
                     let is_orphan = InstInfo::compute_is_orphan(&dict, &cls_name, &head, &[], Some(&self.env.families));
                     self.env.instances.push(InstInfo {
                         class: cls_name.clone(),
@@ -3543,31 +3698,17 @@ impl Checker {
                     });
                     let rep_args = deferred_rep.as_ref().map_or_else(|| ctx[0].args.clone(), |p| p.args.clone());
                     self.derive_assoc_types(&cls_name, &head, &rep_args, tvs_len as u32);
-                    if let Some(rep_pred) = deferred_rep {
-                        pending.push(PendingNewtypeBody {
-                            dict,
-                            class: cls_name,
-                            head,
-                            nvars: tvs_len as u32,
-                            ctx,
-                            rep_pred,
-                            loc: dd.loc,
-                        });
-                    } else if has_supers {
-                        let rep_pred = ctx[0].clone();
-                        pending.push(PendingNewtypeBody {
-                            dict,
-                            class: cls_name,
-                            head,
-                            nvars: tvs_len as u32,
-                            ctx,
-                            rep_pred,
-                            loc: dd.loc,
-                        });
-                    } else {
-                        let p = self.fresh_name("gd");
-                        self.out.push(TopBind { name: dict, body: Core::Lam(p.clone(), Box::new(Core::Var(p))) });
-                    }
+                    let rep_pred = deferred_rep.unwrap_or_else(|| ctx[0].clone());
+                    pending.push(PendingNewtypeBody {
+                        dict,
+                        class: cls_name,
+                        head,
+                        nvars: tvs_len as u32,
+                        ctx,
+                        rep_pred,
+                        check_coercible: true,
+                        loc: dd.loc,
+                    });
                 }
                 continue;
             }
@@ -3766,6 +3907,7 @@ impl Checker {
                         nvars: tvs_len as u32,
                         ctx,
                         rep_pred,
+                        check_coercible: standalone.is_some(),
                         loc: dd.loc,
                     });
                 } else if has_supers {
@@ -3777,6 +3919,7 @@ impl Checker {
                         nvars: tvs_len as u32,
                         ctx,
                         rep_pred,
+                        check_coercible: standalone.is_some(),
                         loc: dd.loc,
                     });
                 } else {
@@ -3855,6 +3998,48 @@ impl Checker {
         for (p, d) in pending.ctx.iter().zip(&params) {
             let pred = super::types::subst_gen_pred(p, &skolems);
             self.add_given(Given { pred, ev: Core::Var(d.clone()) });
+        }
+        if pending.check_coercible {
+            if let (Some(head_last), Some(rep_last)) = (pending.head.last(), pending.rep_pred.args.last()) {
+                let eta = self.constructor_class_arity(&pending.class);
+                let extra: Vec<Ty> = (0..eta)
+                    .map(|i| self.metas.fresh_skolem(&format!("vk{i}")))
+                    .collect();
+                let lhs = Ty::apps(subst_gen(head_last, &skolems), extra.clone());
+                let rhs = Ty::apps(subst_gen(rep_last, &skolems), extra);
+                let coerce_pred = Pred {
+                    class: "GHC.Types.Coercible".into(),
+                    args: vec![rhs.clone(), lhs.clone()],
+                };
+                let cev = self.fresh_name("nc");
+                let coerce_ok = self.with_speculative(|tc| {
+                    tc.with_recovery_scope(|tc| {
+                        let (_, res) = tc.solve(vec![Wanted {
+                            pred: coerce_pred,
+                            ev: cev,
+                            loc: pending.loc,
+                            origin: super::WantedOrigin::Other,
+                        }])?;
+                        if res.is_empty() {
+                            Ok(())
+                        } else {
+                            Err(TcError { loc: pending.loc, msg: String::new() })
+                        }
+                    })
+                });
+                if coerce_ok.is_err() {
+                    self.givens.truncate(givens_len);
+                    let r_show = self.show(&rhs);
+                    let l_show = self.show(&lhs);
+                    return Err(TcError {
+                        loc: pending.loc,
+                        msg: format!(
+                            "Couldn't match representation of type ‘{r_show}’ with that of ‘{l_show}’\n  arising from the ‘deriving’ clause for ‘{}’",
+                            super::types::unqualify(&pending.class),
+                        ),
+                    });
+                }
+            }
         }
         let wanted_pred = super::types::subst_gen_pred(&pending.rep_pred, &skolems);
         let ev = self.fresh_name("nd");
@@ -4300,6 +4485,64 @@ impl Checker {
             })
             .collect())
     }
+    /// Validates a `type role T r1 ... rn` declaration against inferred roles:
+    /// `Phantom < Representational < Nominal`; an explicit role cannot weaken an inferred role.
+    fn check_role_annotation(
+        &self,
+        key: &str,
+        short_name: &str,
+        roles: &[crate::syntax::ast::Role],
+        loc: Loc,
+    ) -> TR<()> {
+        use crate::syntax::ast::Role;
+        let rank = |r: Role| -> u8 {
+            match r {
+                Role::Phantom => 0,
+                Role::Representational => 1,
+                Role::Nominal => 2,
+                Role::Infer => 3,
+            }
+        };
+        let show_role = |r: Role| -> &'static str {
+            match r {
+                Role::Phantom => "phantom",
+                Role::Representational => "representational",
+                Role::Nominal => "nominal",
+                Role::Infer => "_",
+            }
+        };
+        // Abstract datatypes in `.hs-boot` files may declare any role (checked against `.hs`).
+        if let Some(tc) = self.env.tycons.get(key) {
+            if tc.is_boot_abstract {
+                return Ok(());
+            }
+        }
+        let is_class_or_family = self.env.classes.contains_key(key) || self.env.families.contains_key(key);
+        for (idx, &decl_role) in roles.iter().enumerate() {
+            if decl_role == Role::Infer {
+                continue;
+            }
+            let inferred = if is_class_or_family {
+                Role::Nominal
+            } else {
+                let mut visiting = HashSet::new();
+                visiting.insert((key.to_string(), idx));
+                self.infer_tycon_param_role(key, idx, &mut visiting)
+            };
+            if rank(decl_role) < rank(inferred) {
+                return Err(TcError {
+                    loc,
+                    msg: format!(
+                        "Role mismatch on variable {} of ‘{short_name}’:\n  Annotation says {} but role {} is required",
+                        idx + 1,
+                        show_role(decl_role),
+                        show_role(inferred),
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 struct PendingNewtypeBody {
@@ -4309,6 +4552,7 @@ struct PendingNewtypeBody {
     nvars: u32,
     ctx: Vec<Pred>,
     rep_pred: Pred,
+    check_coercible: bool,
     loc: Loc,
 }
 

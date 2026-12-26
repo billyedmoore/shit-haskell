@@ -133,6 +133,59 @@ pub unsafe fn export_call(name: &str, ints: *const u64, floats: *const f64) -> R
     }
     let (args, ret, io, _) = crate::core::foreign_export(name).ok_or("not an export")?;
     let cell = rt.global(name).ok_or("not in the program")?;
+    invoke_cell_callback(rt, cell, args, ret, io, ints, floats)
+}
+
+/// Allocates a `foreign import ccall "wrapper"` C function pointer for Haskell closure `cb`.
+pub fn make_wrapper(rt: &Runtime, sig: &str, ret: char, io: bool, cb: &Cell) -> RR {
+    super::conc::enable_foreign_exports();
+    let stable_idx = {
+        let mut table = rt.stable.borrow_mut();
+        if table.is_empty() {
+            table.push(None);
+        }
+        table.push(Some(cb.clone()));
+        table.len() - 1
+    };
+    let addr = crate::ccall::alloc_wrapper(stable_idx, sig, ret, io).map_err(RtError::Fail)?;
+    Ok(io_result_of(Value::Int(addr as i64)))
+}
+
+/// Invokes a `foreign import ccall "wrapper"` closure rooted at `stable_idx`.
+///
+/// # Safety
+/// `ints` and `floats` hold the callback's C arguments according to `args`.
+pub unsafe fn wrapper_call(
+    stable_idx: usize,
+    args: &str,
+    ret: char,
+    io: bool,
+    ints: *const u64,
+    floats: *const f64,
+) -> Result<u64, String> {
+    let rt = super::conc::runtime().ok_or("no program runs")?;
+    if !super::conc::on_runtime_thread() {
+        return Err("called from a thread the runtime does not run (not supported)".into());
+    }
+    let cell = rt
+        .stable
+        .borrow()
+        .get(stable_idx)
+        .cloned()
+        .flatten()
+        .ok_or("wrapper FunPtr was freed")?;
+    invoke_cell_callback(rt, cell, args, ret, io, ints, floats)
+}
+
+unsafe fn invoke_cell_callback(
+    rt: &Runtime,
+    cell: Cell,
+    args: &str,
+    ret: char,
+    io: bool,
+    ints: *const u64,
+    floats: *const f64,
+) -> Result<u64, String> {
     let uncaught = |e: RtError| match e {
         RtError::Exit(code) => std::process::exit(code),
         RtError::Error(m) | RtError::Fail(m) | RtError::ErrorLoc(m, _) => format!("uncaught exception: {m}"),
@@ -146,6 +199,15 @@ pub unsafe fn export_call(name: &str, ints: *const u64, floats: *const f64) -> R
                 nf += 1;
                 Value::Double(*floats.add(nf - 1))
             }
+            'p' => {
+                ni += 1;
+                let p = *ints.add(ni - 1);
+                if p == 0 {
+                    Value::Addr(Rc::new(RefCell::new(Vec::new())), 0)
+                } else {
+                    Value::Int(p as i64)
+                }
+            }
             _ => {
                 ni += 1;
                 Value::Int(*ints.add(ni - 1) as i64)
@@ -157,7 +219,7 @@ pub unsafe fn export_call(name: &str, ints: *const u64, floats: *const f64) -> R
         v = rt.apply(v, super::new_cell(super::Thunk::Done(unit_value()))).map_err(uncaught)?;
         v = match v {
             Value::Con(c) if c.args.len() == 2 => rt.force(&c.args[1]).map_err(uncaught)?,
-            _ => return Err("internal: an IO export answered no result pair".into()),
+            _ => return Err("internal: an IO callback answered no result pair".into()),
         };
     }
     if ret == 'v' {
@@ -406,6 +468,15 @@ pub fn call(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
             }
             Ok(io_result_of(unit_value()))
         }
+        "freeHaskellFunctionPtr" => (|| {
+            let ptr = raw_word(rt, &args[0])?;
+            if let Some(stable_idx) = crate::ccall::free_wrapper(ptr) {
+                if let Some(slot) = rt.stable.borrow_mut().get_mut(stable_idx) {
+                    *slot = None;
+                }
+            }
+            Ok(io_result_of(unit_value()))
+        })(),
         // The RTS's exit: standard output is flushed, then the process ends with the code. A
         // signal exit ends the process with the conventional 128 + signal status.
         "shutdownHaskellAndExit" => int_of(rt, &args[0]).map(|code| {

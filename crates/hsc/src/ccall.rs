@@ -189,7 +189,7 @@ pub fn inline_direct_sym(name: &str) -> Option<String> {
         Some("rint".to_string())
     } else if sym == "rintFloat" {
         Some("rintf".to_string())
-    } else if is_rts_override_sym(sym) || sym.starts_with('&') || sym == "dynamic" || sym == "wrapper" {
+    } else if is_rts_override_sym(sym) || sym.starts_with('&') || sym == "dynamic" || sym == "wrapper" || sym.starts_with("wrapper:") {
         None
     } else if let Some(ca) = parse_capi(name) {
         (!ca.value && !ca.symbol.starts_with('&')).then(|| capi_wrapper_for(&ca))
@@ -915,4 +915,314 @@ pub unsafe extern "C" fn hsc_fexport_call(name: *const std::ffi::c_char, ints: *
         eprintln!("hsc runtime: foreign export {}: {why}", crate::core::foreign_export(name).map_or(name, |e| e.3));
         std::process::exit(1)
     })
+}
+
+/// Parses the symbol part of a `foreign import ccall "wrapper"` primitive (`wrapper:1` for an
+/// IO-returning callback, `wrapper:0` for a pure callback).
+pub fn parse_wrapper(sym: &str) -> Option<bool> {
+    match sym.strip_prefix("wrapper:")? {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Native runtime callback for `foreign import ccall "wrapper"` closures (unset in interpreter).
+static NATIVE_WRAPPER_CALL: std::sync::atomic::AtomicPtr<()> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+type WrapperCall = unsafe fn(usize, &str, char, bool, *const u64, *const f64) -> Result<u64, String>;
+
+pub fn set_native_wrapper_call(f: WrapperCall) {
+    NATIVE_WRAPPER_CALL.store(f as *mut (), std::sync::atomic::Ordering::Relaxed);
+}
+
+#[derive(Clone)]
+struct WrapperSlot {
+    stable_idx: usize,
+    args: String,
+    ret: char,
+    io: bool,
+    addr: usize,
+}
+
+struct WrapperTable {
+    slots: Vec<Option<WrapperSlot>>,
+    free_slots: Vec<usize>,
+    by_addr: std::collections::HashMap<usize, usize>,
+    trampolines: Vec<usize>,
+}
+
+fn wrapper_table() -> &'static std::sync::Mutex<WrapperTable> {
+    static TABLE: std::sync::OnceLock<std::sync::Mutex<WrapperTable>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::sync::Mutex::new(WrapperTable {
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            by_addr: std::collections::HashMap::new(),
+            trampolines: Vec::new(),
+        })
+    })
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+extern "C" {
+    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+    fn hsc_wrapper_trampoline_entry();
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+std::arch::global_asm!(
+    ".global hsc_wrapper_trampoline_entry",
+    "hsc_wrapper_trampoline_entry:",
+    "push rbp",
+    "mov rbp, rsp",
+    "sub rsp, 128",
+    "mov [rsp + 0], rdi",
+    "mov [rsp + 8], rsi",
+    "mov [rsp + 16], rdx",
+    "mov [rsp + 24], rcx",
+    "mov [rsp + 32], r8",
+    "mov [rsp + 40], r9",
+    "movsd [rsp + 48], xmm0",
+    "movsd [rsp + 56], xmm1",
+    "movsd [rsp + 64], xmm2",
+    "movsd [rsp + 72], xmm3",
+    "movsd [rsp + 80], xmm4",
+    "movsd [rsp + 88], xmm5",
+    "movsd [rsp + 96], xmm6",
+    "movsd [rsp + 104], xmm7",
+    "mov rdi, r10",
+    "lea rsi, [rsp + 0]",
+    "lea rdx, [rsp + 48]",
+    "lea rcx, [rbp + 16]",
+    "lea r8, [rsp + 112]",
+    "call {dispatch}",
+    "mov rcx, [rsp + 112]",
+    "cmp rcx, 0",
+    "je 2f",
+    "cmp rcx, 1",
+    "je 3f",
+    "movd xmm0, eax",
+    "jmp 2f",
+    "3:",
+    "movq xmm0, rax",
+    "2:",
+    "mov rsp, rbp",
+    "pop rbp",
+    "ret",
+    dispatch = sym hsc_wrapper_dispatch,
+);
+
+/// Dispatches an invocation from a `foreign import ccall "wrapper"` trampoline into the active
+/// Haskell runtime (interpreter or native).
+#[cfg(all(unix, target_arch = "x86_64"))]
+extern "C" fn hsc_wrapper_dispatch(
+    slot_id: u64,
+    gp: *const u64,
+    fp_bits: *const u64,
+    stack_args: *const u64,
+    out_ret_kind: *mut u64,
+) -> u64 {
+    let slot = {
+        let tbl = wrapper_table().lock().expect("wrapper table lock");
+        tbl.slots.get(slot_id as usize).and_then(|s| s.clone())
+    };
+    let Some(slot) = slot else {
+        eprintln!("hsc runtime: called freed FunPtr wrapper (slot {slot_id})");
+        std::process::exit(1);
+    };
+    let mut ints: Vec<u64> = Vec::new();
+    let mut floats: Vec<f64> = Vec::new();
+    let (mut gp_i, mut fp_i, mut st_i) = (0usize, 0usize, 0usize);
+    // SAFETY: `gp` has 6 entries, `fp_bits` has 8 entries, and `stack_args` holds any spilled
+    // arguments according to the System V AMD64 ABI matching `slot.args`.
+    unsafe {
+        for ch in slot.args.chars() {
+            match ch {
+                'd' => {
+                    let raw = if fp_i < 8 {
+                        let b = *fp_bits.add(fp_i);
+                        fp_i += 1;
+                        b
+                    } else {
+                        let b = *stack_args.add(st_i);
+                        st_i += 1;
+                        b
+                    };
+                    floats.push(f64::from_bits(raw));
+                }
+                'f' => {
+                    let raw = if fp_i < 8 {
+                        let b = *fp_bits.add(fp_i);
+                        fp_i += 1;
+                        b
+                    } else {
+                        let b = *stack_args.add(st_i);
+                        st_i += 1;
+                        b
+                    };
+                    floats.push(f32::from_bits(raw as u32) as f64);
+                }
+                _ => {
+                    let raw = if gp_i < 6 {
+                        let v = *gp.add(gp_i);
+                        gp_i += 1;
+                        v
+                    } else {
+                        let v = *stack_args.add(st_i);
+                        st_i += 1;
+                        v
+                    };
+                    let ext = match ch {
+                        'b' => raw as i8 as i64 as u64,
+                        'B' => raw as u8 as u64,
+                        'h' => raw as i16 as i64 as u64,
+                        'H' => raw as u16 as u64,
+                        'w' => raw as i32 as i64 as u64,
+                        'W' => raw as u32 as u64,
+                        _ => raw,
+                    };
+                    ints.push(ext);
+                }
+            }
+        }
+        let native = NATIVE_WRAPPER_CALL.load(std::sync::atomic::Ordering::Relaxed);
+        let answer = if native.is_null() {
+            crate::interp::ffi::wrapper_call(slot.stable_idx, &slot.args, slot.ret, slot.io, ints.as_ptr(), floats.as_ptr())
+        } else {
+            // SAFETY: only `set_native_wrapper_call` stores it.
+            std::mem::transmute::<*mut (), WrapperCall>(native)(
+                slot.stable_idx,
+                &slot.args,
+                slot.ret,
+                slot.io,
+                ints.as_ptr(),
+                floats.as_ptr(),
+            )
+        };
+        let bits = answer.unwrap_or_else(|why| {
+            eprintln!("hsc runtime: foreign wrapper callback failed: {why}");
+            std::process::exit(1)
+        });
+        match slot.ret {
+            'v' => {
+                *out_ret_kind = 0;
+                0
+            }
+            'd' => {
+                *out_ret_kind = 1;
+                bits
+            }
+            'f' => {
+                *out_ret_kind = 2;
+                (f64::from_bits(bits) as f32).to_bits() as u64
+            }
+            'b' => {
+                *out_ret_kind = 0;
+                bits as i8 as i64 as u64
+            }
+            'B' => {
+                *out_ret_kind = 0;
+                bits as u8 as u64
+            }
+            'h' => {
+                *out_ret_kind = 0;
+                bits as i16 as i64 as u64
+            }
+            'H' => {
+                *out_ret_kind = 0;
+                bits as u16 as u64
+            }
+            'w' => {
+                *out_ret_kind = 0;
+                bits as i32 as i64 as u64
+            }
+            'W' => {
+                *out_ret_kind = 0;
+                bits as u32 as u64
+            }
+            _ => {
+                *out_ret_kind = 0;
+                bits
+            }
+        }
+    }
+}
+
+/// Allocates an executable C function pointer trampoline bound to `stable_idx` and callback
+/// signature `(args, ret, io)`.
+pub fn alloc_wrapper(stable_idx: usize, args: &str, ret: char, io: bool) -> Result<u64, String> {
+    #[cfg(not(all(unix, target_arch = "x86_64")))]
+    {
+        let _ = (stable_idx, args, ret, io);
+        return Err("foreign import ccall \"wrapper\" is only supported on x86-64 Unix".into());
+    }
+    #[cfg(all(unix, target_arch = "x86_64"))]
+    {
+        const SLOT_SIZE: usize = 32;
+        const PAGE_SIZE: usize = 4096;
+        const SLOTS_PER_PAGE: usize = PAGE_SIZE / SLOT_SIZE;
+        const PROT_RWX: i32 = 1 | 2 | 4;
+        const MAP_PRIVATE_ANON: i32 = 0x02 | 0x20;
+
+        let mut tbl = wrapper_table().lock().map_err(|_| "wrapper table poisoned".to_string())?;
+        let slot_id = if let Some(id) = tbl.free_slots.pop() {
+            id
+        } else {
+            let id = tbl.slots.len();
+            tbl.slots.push(None);
+            if id >= tbl.trampolines.len() {
+                // SAFETY: anonymous RWX page for 32-byte x86-64 trampolines.
+                let page = unsafe { mmap(std::ptr::null_mut(), PAGE_SIZE, PROT_RWX, MAP_PRIVATE_ANON, -1, 0) };
+                if page.is_null() || page == (!0usize as *mut u8) {
+                    tbl.slots.pop();
+                    return Err("mmap failed while allocating FFI wrapper trampoline".into());
+                }
+                let base = page as usize;
+                for k in 0..SLOTS_PER_PAGE {
+                    tbl.trampolines.push(base + k * SLOT_SIZE);
+                }
+            }
+            id
+        };
+        let addr = tbl.trampolines[slot_id];
+        let entry = hsc_wrapper_trampoline_entry as *const () as usize as u64;
+        let mut code = [0x90u8; SLOT_SIZE];
+        // movabs r10, slot_id
+        code[0] = 0x49;
+        code[1] = 0xba;
+        code[2..10].copy_from_slice(&(slot_id as u64).to_le_bytes());
+        // movabs r11, hsc_wrapper_trampoline_entry
+        code[10] = 0x49;
+        code[11] = 0xbb;
+        code[12..20].copy_from_slice(&entry.to_le_bytes());
+        // jmp r11
+        code[20] = 0x41;
+        code[21] = 0xff;
+        code[22] = 0xe3;
+        // SAFETY: `addr` points to a dedicated 32-byte RWX slot in an mmap'd page.
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), addr as *mut u8, SLOT_SIZE);
+        }
+        tbl.slots[slot_id] = Some(WrapperSlot {
+            stable_idx,
+            args: args.to_string(),
+            ret,
+            io,
+            addr,
+        });
+        tbl.by_addr.insert(addr, slot_id);
+        Ok(addr as u64)
+    }
+}
+
+/// Releases a trampoline allocated by `alloc_wrapper`, returning its `stable_idx` so the runtime
+/// can unroot the Haskell closure.
+pub fn free_wrapper(addr: u64) -> Option<usize> {
+    let mut tbl = wrapper_table().lock().ok()?;
+    let slot_id = tbl.by_addr.remove(&(addr as usize))?;
+    let slot = tbl.slots.get_mut(slot_id)?.take()?;
+    debug_assert_eq!(slot.addr, addr as usize);
+    tbl.free_slots.push(slot_id);
+    Some(slot.stable_idx)
 }

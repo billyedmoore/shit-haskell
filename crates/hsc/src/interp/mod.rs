@@ -66,7 +66,7 @@ pub enum Value {
 pub struct ByteArray {
     pub(crate) data: Rc<RefCell<Vec<u8>>>,
     // GHC 9.12 distinguishes explicit pinning from weak pinning of large objects.
-    pinned: bool,
+    pub(crate) pinned: bool,
 }
 
 impl Value {
