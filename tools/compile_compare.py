@@ -125,7 +125,7 @@ def build_metadata(args, before, after, ghc):
 
 def measure_progs(
     sources, before, after, ghc, levels, cache_modes, runs, work, base_env, timeout,
-    cold_runs=None, before_libdir=None,
+    cold_runs=None, before_libdir=None, confirm_runs=0, max_item_regression=None, min_item_delta_ms=0.0,
 ):
     """Measure cold and/or warm end-to-end native compile times + phase profiles on bench/progs."""
     sides = []
@@ -211,6 +211,38 @@ def measure_progs(
                         print(f"[progs/{cache_mode}/-O{level}] {prog_name} {side_name} run {r + 1}: {elapsed * 1000:.1f}ms", flush=True)
                         shutil.rmtree(out_dir, ignore_errors=True)
 
+                initial_samples = None
+                if before and confirm_runs > 0 and max_item_regression is not None:
+                    b_med = statistics.median(wall_samples["Before"])
+                    a_med = statistics.median(wall_samples["After"])
+                    if (
+                        b_med > 0
+                        and (a_med / b_med) > max_item_regression
+                        and (a_med - b_med) * 1000.0 >= min_item_delta_ms
+                    ):
+                        print(
+                            f"[progs/{cache_mode}/-O{level}] confirming flagged {prog_name}: "
+                            f"initial {a_med * 1000:.1f}ms vs {b_med * 1000:.1f}ms ({a_med / b_med:.3f}x) "
+                            f"with {confirm_runs} paired runs",
+                            flush=True,
+                        )
+                        hsc_pair = [("Before", "hsc", before), ("After", "hsc", after)]
+                        confirm = {"Before": [], "After": []}
+                        for r in range(confirm_runs):
+                            order = hsc_pair if r % 2 == 0 else list(reversed(hsc_pair))
+                            for side_name, kind, binary in order:
+                                out_dir = prog_dir / f"{side_name.lower()}-confirm-{r + 1}"
+                                shutil.rmtree(out_dir, ignore_errors=True)
+                                out_dir.mkdir(parents=True, exist_ok=True)
+                                env, cmd = make_env_and_cmd(side_name, kind, binary, out_dir, f"confirm-{r + 1}", profile=False)
+                                elapsed, _, _ = run_cmd(cmd, env, source.parent, out_dir / "build", timeout)
+                                confirm[side_name].append(elapsed)
+                                print(f"[progs/{cache_mode}/-O{level}] {prog_name} {side_name} confirm {r + 1}: {elapsed * 1000:.1f}ms", flush=True)
+                                shutil.rmtree(out_dir, ignore_errors=True)
+                        initial_samples = {"Before": wall_samples["Before"], "After": wall_samples["After"]}
+                        wall_samples["Before"] = confirm["Before"]
+                        wall_samples["After"] = confirm["After"]
+
                 # Single dedicated profiling pass with HSC_TIME=1 / -ddump-timings.
                 profiles = {}
                 for side_name, kind, binary in sides:
@@ -248,12 +280,15 @@ def measure_progs(
                             else:
                                 p.unlink(missing_ok=True)
 
-                progs_data[cache_mode][level_key][prog_name] = {
+                entry = {
                     "samples_s": wall_samples,
                     "median_ms": {k: round(statistics.median(v) * 1000.0, 3) for k, v in wall_samples.items()},
                     "best_ms": {k: round(min(v) * 1000.0, 3) for k, v in wall_samples.items()},
                     "profiles": profiles,
                 }
+                if initial_samples is not None:
+                    entry["initial_samples_s"] = initial_samples
+                progs_data[cache_mode][level_key][prog_name] = entry
     return progs_data
 
 
@@ -284,7 +319,10 @@ def setup_stress_workload(workload, wl_dir):
     return hs, ["-c"]
 
 
-def measure_stress(workloads, before, after, ghc, runs, work, base_env, timeout, before_libdir=None):
+def measure_stress(
+    workloads, before, after, ghc, runs, work, base_env, timeout,
+    before_libdir=None, confirm_runs=0, max_item_regression=None, min_item_delta_ms=0.0,
+):
     """Measure front-end stress workloads from compilebench.py with phase profiles."""
     stress_data = {}
     for workload in workloads:
@@ -321,6 +359,44 @@ def measure_stress(workloads, before, after, ghc, runs, work, base_env, timeout,
                 if r >= 0:
                     samples[name].append(elapsed)
                     print(f"[stress/{workload}] {name} run {r + 1}: {elapsed * 1000:.1f}ms", flush=True)
+
+        initial_samples = None
+        if before and confirm_runs > 0 and max_item_regression is not None:
+            b_med = statistics.median(samples["Before"])
+            a_med = statistics.median(samples["After"])
+            if (
+                b_med > 0
+                and (a_med / b_med) > max_item_regression
+                and (a_med - b_med) * 1000.0 >= min_item_delta_ms
+            ):
+                print(
+                    f"[stress/{workload}] confirming flagged workload: "
+                    f"initial {a_med * 1000:.1f}ms vs {b_med * 1000:.1f}ms ({a_med / b_med:.3f}x) "
+                    f"with {confirm_runs} paired runs",
+                    flush=True,
+                )
+                hsc_pair = [("Before", "hsc", before, []), ("After", "hsc", after, [])]
+                confirm = {"Before": [], "After": []}
+                for r in range(confirm_runs):
+                    order = hsc_pair if r % 2 == 0 else list(reversed(hsc_pair))
+                    for name, kind, binary, flags in order:
+                        out = wl_dir / name.replace(" ", "-")
+                        out.mkdir(exist_ok=True)
+                        env = dict(base_env, XDG_CACHE_HOME=str(wl_dir / f"cache-{name.replace(' ', '-')}"))
+                        if name == "Before" and before_libdir:
+                            env["HSC_LIBDIR"] = before_libdir
+                        if not warm:
+                            env["HSC_NO_CACHE"] = "1"
+                        cmd = [
+                            binary, *flags, *([] if warm else ["-fforce-recomp"]), *mode, str(hs),
+                            "-i" + str(wl_dir), "-odir", str(out), "-hidir", str(out),
+                        ]
+                        elapsed, _, _ = run_cmd(cmd, env, wl_dir, out / f"confirm-{r + 1}", timeout)
+                        confirm[name].append(elapsed)
+                        print(f"[stress/{workload}] {name} confirm {r + 1}: {elapsed * 1000:.1f}ms", flush=True)
+                initial_samples = {"Before": samples["Before"], "After": samples["After"]}
+                samples["Before"] = confirm["Before"]
+                samples["After"] = confirm["After"]
 
         # Dedicated profiling pass per compiler. Reuse the warmed `-odir`/`-hidir` directory
         # so warm stress workloads profile the same warmed state measured above.
@@ -361,12 +437,15 @@ def measure_stress(workloads, before, after, ghc, runs, work, base_env, timeout,
                     "buckets_ms": timing_parse.bucket_ghc(parsed["phases_ms"], wall_ms=prof_elapsed * 1000.0),
                 }
 
-        stress_data[workload] = {
+        entry = {
             "warm": warm,
             "samples_s": samples,
             "median_ms": {k: round(statistics.median(v) * 1000.0, 3) for k, v in samples.items()},
             "profiles": profiles,
         }
+        if initial_samples is not None:
+            entry["initial_samples_s"] = initial_samples
+        stress_data[workload] = entry
     return stress_data
 
 
@@ -760,6 +839,8 @@ def main():
     parser.add_argument("--runs", type=int, default=3, help="timed wall-clock runs per compiler")
     parser.add_argument("--cold-runs", type=int, default=None,
                         help="optional override for cold prog build runs (defaults to --runs)")
+    parser.add_argument("--confirm-runs", type=int, default=0,
+                        help="if > 0, tightly re-measure any single program/workload that trips --max-item-regression")
     parser.add_argument("--cpu", help="CPU to pin to, or 'auto' for the lowest available")
     parser.add_argument("--program", action="append", help="program stem in --bench; repeat to select several")
     parser.add_argument("--stress-workload", action="append", choices=ALL_STRESS_WORKLOADS,
@@ -778,6 +859,8 @@ def main():
 
     if args.runs < 1 or args.timeout <= 0 or (args.cold_runs is not None and args.cold_runs < 1):
         parser.error("--runs, --cold-runs, and --timeout must be positive")
+    if args.confirm_runs < 0:
+        parser.error("--confirm-runs must be nonnegative")
     if args.max_suite_regression is not None and (
         not math.isfinite(args.max_suite_regression) or args.max_suite_regression <= 1.0
     ):
@@ -839,6 +922,8 @@ def main():
         evidence["progs"] = measure_progs(
             sources, before, after, ghc, levels, cache_modes, args.runs, work, base_env, args.timeout,
             cold_runs=args.cold_runs, before_libdir=before_libdir,
+            confirm_runs=args.confirm_runs, max_item_regression=args.max_item_regression,
+            min_item_delta_ms=args.min_item_delta_ms,
         )
         (work / "compile_times.json").write_text(json.dumps(evidence, indent=2) + "\n")
 
@@ -847,6 +932,8 @@ def main():
         evidence["stress"] = measure_stress(
             workloads, before, after, ghc, args.runs, work, base_env, args.timeout,
             before_libdir=before_libdir,
+            confirm_runs=args.confirm_runs, max_item_regression=args.max_item_regression,
+            min_item_delta_ms=args.min_item_delta_ms,
         )
         (work / "compile_times.json").write_text(json.dumps(evidence, indent=2) + "\n")
 
