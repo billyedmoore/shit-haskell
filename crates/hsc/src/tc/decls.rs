@@ -4352,7 +4352,7 @@ fn cyclic_components(edges: &[Vec<usize>]) -> impl Iterator<Item = Vec<usize>> +
 fn standard_instance_argument(ty: &Ty) -> bool {
     let (head, args) = ty.split_apps();
     let mut seen = std::collections::HashSet::new();
-    matches!(head, Ty::Con(name) if !name.starts_with('#'))
+    matches!(head, Ty::Con(_))
         && args.iter().all(|arg| matches!(arg, Ty::Gen(id) if seen.insert(*id)))
 }
 
