@@ -2222,7 +2222,11 @@ impl Checker {
                 Ok((c, scheme.ty))
             }
             Expr::Wild(loc) => self.report_hole("_", *loc, None),
-            Expr::AsPat(_, _, loc) | Expr::LazyPat(_, loc) | Expr::BangPat(_, loc) | Expr::ViewPat(_, _, loc) => {
+            Expr::AsPat(_, _, loc)
+            | Expr::LazyPat(_, loc)
+            | Expr::BangPat(_, loc)
+            | Expr::ViewPat(_, _, loc)
+            | Expr::OrPat(_, loc) => {
                 self.loc = *loc;
                 self.err("Pattern syntax in expression context")
             }
@@ -3500,6 +3504,17 @@ impl Checker {
                 });
                 Ok((CPat::View(ce, Box::new(inner)), tree))
             }
+            Pat::Or(alts, loc) => {
+                self.loc = *loc;
+                let mut calts = Vec::with_capacity(alts.len());
+                for alt in alts {
+                    let givens_mark = self.givens.len();
+                    let (cp, _) = self.check_pat_usage(alt, ty, false)?;
+                    self.givens.truncate(givens_mark);
+                    calts.push(cp);
+                }
+                Ok((CPat::Or(calts), track.then_some(PatUsageTree::Wild { loc: *loc })))
+            }
             Pat::TyArg(_, loc) => {
                 self.loc = *loc;
                 self.err("Illegal invisible type pattern in this position")
@@ -3899,7 +3914,7 @@ impl Checker {
                 self.con_gadt_info(con).is_some_and(|info| !info.refined.is_empty())
                     || fields.iter().any(|(_, p)| p.as_ref().is_some_and(|p| self.pat_has_gadt_refinement(p)))
             }
-            Pat::Tuple(ps, _) | Pat::List(ps, _) => ps.iter().any(|p| self.pat_has_gadt_refinement(p)),
+            Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Or(ps, _) => ps.iter().any(|p| self.pat_has_gadt_refinement(p)),
             Pat::Bang(s, _) | Pat::Lazy(s, _) | Pat::As(_, s, _) | Pat::Sig(s, _, _) | Pat::View(_, s, _) => {
                 self.pat_has_gadt_refinement(s)
             }
@@ -4727,6 +4742,7 @@ impl Checker {
             | Pat::As(_, sub, _)
             | Pat::View(_, sub, _) => self.irrefutable(sub),
             Pat::Tuple(ps, _) => ps.iter().all(|p| self.irrefutable(p)),
+            Pat::Or(ps, _) => ps.iter().any(|p| self.irrefutable(p)),
             Pat::Rec { con, fields, .. } => {
                 let single = self
                     .env
@@ -5723,7 +5739,7 @@ fn wrap_cpat_binds(pat: &mut CPat, binds: &[(String, Core)]) {
             wrap_cpat_binds(inner, binds);
         }
         CPat::As(_, p) | CPat::Bang(p) | CPat::Lazy(p) => wrap_cpat_binds(p, binds),
-        CPat::Con(_, ps) | CPat::Ordered(_, ps, _) => {
+        CPat::Con(_, ps) | CPat::Ordered(_, ps, _) | CPat::Or(ps) => {
             for p in ps {
                 wrap_cpat_binds(p, binds);
             }
@@ -5753,7 +5769,7 @@ pub(super) fn wrap_cpat_needed_binds(pat: &mut CPat, binds: &[(String, Core)]) {
             wrap_cpat_needed_binds(inner, binds);
         }
         CPat::As(_, p) | CPat::Bang(p) | CPat::Lazy(p) => wrap_cpat_needed_binds(p, binds),
-        CPat::Con(_, ps) | CPat::Ordered(_, ps, _) => {
+        CPat::Con(_, ps) | CPat::Ordered(_, ps, _) | CPat::Or(ps) => {
             for p in ps {
                 wrap_cpat_needed_binds(p, binds);
             }

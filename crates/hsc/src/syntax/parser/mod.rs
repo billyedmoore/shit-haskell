@@ -1329,6 +1329,7 @@ fn pat_loc(p: &Pat) -> Loc {
         | Pat::Bang(_, l)
         | Pat::Sig(_, _, l)
         | Pat::View(_, _, l)
+        | Pat::Or(_, l)
         | Pat::OpChain(_, l)
         | Pat::Splice(_, l)
         | Pat::TyArg(_, l) => *l,
@@ -1346,7 +1347,7 @@ fn make_strict_pat(p: &mut Pat) {
 
 fn strict_pat_exprs(p: &mut Pat) {
     match p {
-        Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) => {
+        Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Or(ps, _) => {
             for sub in ps {
                 strict_pat_exprs(sub);
             }
@@ -1493,6 +1494,11 @@ fn strict_expr(e: &mut Expr) {
         Expr::App(a, b) | Expr::ViewPat(a, b, _) => {
             strict_expr(a);
             strict_expr(b);
+        }
+        Expr::OrPat(alts, _) => {
+            for a in alts {
+                strict_expr(a);
+            }
         }
         Expr::TyApp(a, _, _)
         | Expr::Sig(a, _, _)

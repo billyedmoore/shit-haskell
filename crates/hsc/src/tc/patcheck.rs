@@ -1099,9 +1099,49 @@ impl<'a> PatChecker<'a> {
                     MPat::Opaque
                 }
             }
+            Pat::Or(alts, _) => {
+                if alts.iter().any(|a| is_irrefutable_pat(self.checker, a)) {
+                    for a in alts {
+                        let _ = self.convert_pat(a, ty, refs);
+                    }
+                    MPat::Wild
+                } else {
+                    for a in alts {
+                        let _ = self.convert_pat(a, ty, refs);
+                    }
+                    MPat::Opaque
+                }
+            }
             Pat::TyArg(..) => MPat::Wild,
             Pat::OpChain(..) | Pat::Splice(..) => MPat::Opaque,
         }
+    }
+
+    /// Expands any `Pat::Or` alternatives in a row of patterns into a list of `MPat` rows
+    /// (capped at 64 rows to avoid combinatorial blowup) so exhaustiveness and redundancy
+    /// checks accurately cover or-patterns.
+    fn convert_row_alts(&mut self, pats: &[Pat], tys: &[Ty], refs: &HashMap<u32, Ty>) -> Vec<Vec<MPat>> {
+        if !pats.iter().any(pat_has_or) {
+            return vec![pats.iter().zip(tys).map(|(p, t)| self.convert_pat(p, t, refs)).collect()];
+        }
+        let mut rows: Vec<Vec<MPat>> = vec![Vec::with_capacity(pats.len())];
+        for (p, t) in pats.iter().zip(tys) {
+            let expanded = expand_pat_or(p, 64);
+            let mpats: Vec<MPat> = expanded.iter().map(|ep| self.convert_pat(ep, t, refs)).collect();
+            let mut next = Vec::new();
+            for r in &rows {
+                for mp in &mpats {
+                    if next.len() >= 64 {
+                        break;
+                    }
+                    let mut nr = r.clone();
+                    nr.push(mp.clone());
+                    next.push(nr);
+                }
+            }
+            rows = next;
+        }
+        rows
     }
 
     fn convert_lit(&self, lit: &Lit, negative: bool, ty: &Ty, refs: &HashMap<u32, Ty>) -> MPat {
@@ -1524,13 +1564,10 @@ impl<'a> PatChecker<'a> {
         let mut covered: Vec<Vec<MPat>> = Vec::with_capacity(rows.len());
 
         for (pats, rhs, row_loc) in rows {
-            let mpats: Vec<MPat> = pats
+            let expanded_rows = self.convert_row_alts(pats, tys, &refs);
+            let useful = expanded_rows
                 .iter()
-                .zip(tys)
-                .map(|(p, t)| self.convert_pat(p, t, &refs))
-                .collect();
-
-            let useful = self.is_useful(&covered, &mpats, tys, &refs, 0);
+                .any(|mpats| self.is_useful(&covered, mpats, tys, &refs, 0));
             if !useful {
                 if check_overlap {
                     let msg = format!("Pattern match is redundant\nIn {context_desc}");
@@ -1541,7 +1578,7 @@ impl<'a> PatChecker<'a> {
 
             match &rhs.body {
                 Body::Plain(_) => {
-                    covered.push(mpats);
+                    covered.extend(expanded_rows);
                 }
                 Body::Guarded(alts) => {
                     let mut guard_covered = false;
@@ -1557,14 +1594,16 @@ impl<'a> PatChecker<'a> {
                         }
                         if is_unconditional_guard(self.checker, stmts) {
                             guard_covered = true;
-                        } else if let Some(refined) =
-                            self.guard_refined_row(pats, &mpats, tys, stmts, &refs)
-                        {
-                            guard_refined.push(refined);
+                        } else if expanded_rows.len() == 1 {
+                            if let Some(refined) =
+                                self.guard_refined_row(pats, &expanded_rows[0], tys, stmts, &refs)
+                            {
+                                guard_refined.push(refined);
+                            }
                         }
                     }
                     if guard_covered {
-                        covered.push(mpats);
+                        covered.extend(expanded_rows);
                     } else {
                         covered.extend(guard_refined);
                     }
@@ -1841,6 +1880,7 @@ fn is_irrefutable_pat(checker: &Checker, pat: &Pat) -> bool {
         | Pat::Sig(sub, _, _)
         | Pat::View(_, sub, _) => is_irrefutable_pat(checker, sub),
         Pat::Tuple(ps, _) => ps.iter().all(|p| is_irrefutable_pat(checker, p)),
+        Pat::Or(ps, _) => ps.iter().any(|p| is_irrefutable_pat(checker, p)),
         Pat::Con(q, args, _) => {
             let key = checker.resolve_key(&qkey(q));
             let single = checker
@@ -2080,7 +2120,9 @@ fn pat_has_lazy(pat: &Pat) -> bool {
         Pat::As(_, sub, _) | Pat::Bang(sub, _) | Pat::Sig(sub, _, _) | Pat::View(_, sub, _) => {
             pat_has_lazy(sub)
         }
-        Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Con(_, ps, _) => ps.iter().any(pat_has_lazy),
+        Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Con(_, ps, _) | Pat::Or(ps, _) => {
+            ps.iter().any(pat_has_lazy)
+        }
         Pat::Rec { fields, .. } => fields
             .iter()
             .any(|(_, sub)| sub.as_ref().is_some_and(pat_has_lazy)),
@@ -2092,6 +2134,93 @@ fn pat_has_lazy(pat: &Pat) -> bool {
     }
 }
 
+fn pat_has_or(pat: &Pat) -> bool {
+    match pat {
+        Pat::Or(..) => true,
+        Pat::As(_, sub, _)
+        | Pat::Bang(sub, _)
+        | Pat::Sig(sub, _, _)
+        | Pat::View(_, sub, _)
+        | Pat::Lazy(sub, _) => pat_has_or(sub),
+        Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Con(_, ps, _) => ps.iter().any(pat_has_or),
+        Pat::Rec { fields, .. } => fields
+            .iter()
+            .any(|(_, sub)| sub.as_ref().is_some_and(pat_has_or)),
+        _ => false,
+    }
+}
+
+fn expand_pat_or(pat: &Pat, cap: usize) -> Vec<Pat> {
+    if !pat_has_or(pat) {
+        return vec![pat.clone()];
+    }
+    match pat {
+        Pat::Or(alts, _) => {
+            let mut out = Vec::new();
+            for a in alts {
+                for ep in expand_pat_or(a, cap) {
+                    if out.len() >= cap {
+                        return out;
+                    }
+                    out.push(ep);
+                }
+            }
+            out
+        }
+        Pat::Con(q, ps, loc) => {
+            let mut acc: Vec<Vec<Pat>> = vec![Vec::with_capacity(ps.len())];
+            for p in ps {
+                let subs = expand_pat_or(p, cap);
+                let mut next = Vec::new();
+                for r in &acc {
+                    for s in &subs {
+                        if next.len() >= cap {
+                            break;
+                        }
+                        let mut nr = r.clone();
+                        nr.push(s.clone());
+                        next.push(nr);
+                    }
+                }
+                acc = next;
+            }
+            acc.into_iter().map(|args| Pat::Con(q.clone(), args, *loc)).collect()
+        }
+        Pat::Tuple(ps, loc) => {
+            let mut acc: Vec<Vec<Pat>> = vec![Vec::with_capacity(ps.len())];
+            for p in ps {
+                let subs = expand_pat_or(p, cap);
+                let mut next = Vec::new();
+                for r in &acc {
+                    for s in &subs {
+                        if next.len() >= cap {
+                            break;
+                        }
+                        let mut nr = r.clone();
+                        nr.push(s.clone());
+                        next.push(nr);
+                    }
+                }
+                acc = next;
+            }
+            acc.into_iter().map(|args| Pat::Tuple(args, *loc)).collect()
+        }
+        Pat::As(v, sub, loc) => expand_pat_or(sub, cap)
+            .into_iter()
+            .map(|s| Pat::As(v.clone(), Box::new(s), *loc))
+            .collect(),
+        Pat::Bang(sub, loc) => expand_pat_or(sub, cap)
+            .into_iter()
+            .map(|s| Pat::Bang(Box::new(s), *loc))
+            .collect(),
+        Pat::Sig(sub, ty, loc) => expand_pat_or(sub, cap)
+            .into_iter()
+            .map(|s| Pat::Sig(Box::new(s), ty.clone(), *loc))
+            .collect(),
+        _ => vec![pat.clone()],
+    }
+}
+
 fn pat_has_list(pat: &Pat) -> bool {
     match pat {
         Pat::List(..) => true,
@@ -2100,7 +2229,7 @@ fn pat_has_list(pat: &Pat) -> bool {
         | Pat::Sig(sub, _, _)
         | Pat::View(_, sub, _)
         | Pat::Lazy(sub, _) => pat_has_list(sub),
-        Pat::Tuple(ps, _) | Pat::Con(_, ps, _) => ps.iter().any(pat_has_list),
+        Pat::Tuple(ps, _) | Pat::Con(_, ps, _) | Pat::Or(ps, _) => ps.iter().any(pat_has_list),
         Pat::Rec { fields, .. } => fields
             .iter()
             .any(|(_, sub)| sub.as_ref().is_some_and(pat_has_list)),
@@ -2120,7 +2249,7 @@ fn pat_has_str_lit(pat: &Pat) -> bool {
         | Pat::Sig(sub, _, _)
         | Pat::View(_, sub, _)
         | Pat::Lazy(sub, _) => pat_has_str_lit(sub),
-        Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Con(_, ps, _) => {
+        Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Con(_, ps, _) | Pat::Or(ps, _) => {
             ps.iter().any(pat_has_str_lit)
         }
         Pat::Rec { fields, .. } => fields

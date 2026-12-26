@@ -37,6 +37,19 @@ fn is_numeric_class(class: &str) -> bool {
         )
 }
 
+/// Additional interactive/standard classes that trigger defaulting under `ExtendedDefaultRules`.
+fn is_extended_default_class(class: &str) -> bool {
+    if is_numeric_class(class) {
+        return true;
+    }
+    let unqualified = class.rsplit('.').next().unwrap_or(class);
+    let is_std = class.starts_with("GHC.Internal.")
+        || class.starts_with("GHC.Classes.")
+        || class.starts_with("GHC.Show.")
+        || class.starts_with("Base.");
+    is_std && matches!(unqualified, "Show" | "Eq" | "Ord" | "Foldable" | "Traversable")
+}
+
 /// The class of equality constraints `a ~ b` (the builtin type operator `~`). Their evidence is
 /// a unit value; a wanted one is solved by unification and a given one refines rigid variables.
 pub const EQ_CLASS: &str = "Builtin.~";
@@ -4034,11 +4047,20 @@ impl Checker {
                 // OverloadedStrings: a type that `IsString` constrains defaults to `String`, as GHC
                 // defaults it (`putQ "text"` in a splice).
                 let string_like = self.overloaded_strings && preds_on_m.iter().any(|p| p.class == "GHC.Internal.Data.String.IsString");
-                if !string_like && !preds_on_m.iter().any(|p| is_numeric_class(&p.class)) {
+                let extended_like = self.extended_default_rules
+                    && preds_on_m.iter().any(|p| is_extended_default_class(&p.class));
+                if !string_like && !extended_like && !preds_on_m.iter().any(|p| is_numeric_class(&p.class)) {
                     continue;
                 }
                 let cands: Vec<Ty> = if let Some(defaults) = &self.numeric_defaults {
                     defaults.clone()
+                } else if self.extended_default_rules {
+                    let mut v = vec![Ty::con("Builtin.()"), Ty::con(super::types::LIST)];
+                    if self.overloaded_strings {
+                        v.push(Ty::app(Ty::con(super::types::LIST), Ty::con("GHC.Types.Char")));
+                    }
+                    v.extend(DEFAULT_CANDIDATES.iter().map(|c| Ty::con(c)));
+                    v
                 } else if string_like {
                     vec![Ty::app(Ty::con(super::types::LIST), Ty::con("GHC.Types.Char"))]
                 } else {

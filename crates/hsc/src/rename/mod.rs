@@ -2025,6 +2025,7 @@ impl<'a> Renamer<'a> {
             | Pat::Sig(inner, _, _)
             | Pat::View(_, inner, _) => self.is_irrefutable_pat(inner),
             Pat::Tuple(ps, _) => ps.iter().all(|p| self.is_irrefutable_pat(p)),
+            Pat::Or(ps, _) => ps.iter().any(|p| self.is_irrefutable_pat(p)),
             Pat::Con(q, args, _) => self.is_single_con(q) && args.iter().all(|p| self.is_irrefutable_pat(p)),
             Pat::Rec { con, fields, .. } => {
                 self.is_single_con(con)
@@ -4050,7 +4051,11 @@ impl<'a> Renamer<'a> {
                 Expr::Sig(Box::new(res?), t, loc)
             }
             Expr::Wild(loc) => Expr::Wild(loc),
-            Expr::AsPat(_, _, loc) | Expr::LazyPat(_, loc) | Expr::BangPat(_, loc) | Expr::ViewPat(_, _, loc) => {
+            Expr::AsPat(_, _, loc)
+            | Expr::LazyPat(_, loc)
+            | Expr::BangPat(_, loc)
+            | Expr::ViewPat(_, _, loc)
+            | Expr::OrPat(_, loc) => {
                 return Err(RnError {
                     loc,
                     msg: "Pattern syntax in expression context".into(),
@@ -4310,6 +4315,23 @@ impl<'a> Renamer<'a> {
                 Pat::Sig(Box::new(p), t, loc)
             }
             Pat::View(e, p, loc) => Pat::View(Box::new(self.expr(*e)?), Box::new(self.pat(*p, mode)?), loc),
+            Pat::Or(ps, loc) => {
+                let mut out = Vec::with_capacity(ps.len());
+                for p in ps {
+                    let rp = self.pat(p, mode)?;
+                    let mut bound = Vec::new();
+                    collect_pat_vars(&rp, &mut bound);
+                    if !bound.is_empty() {
+                        let names: Vec<_> = bound.iter().map(|(v, _)| v.as_str()).collect();
+                        return Err(RnError {
+                            loc,
+                            msg: format!("Or-patterns cannot bind variables: {}", names.join(", ")),
+                        });
+                    }
+                    out.push(rp);
+                }
+                Pat::Or(out, loc)
+            }
             Pat::Splice(e, loc) => {
                 if self.stage <= 0 {
                     return Err(RnError { loc, msg: "A pattern splice needs TemplateHaskell".into() });
@@ -4612,7 +4634,7 @@ impl<'a> Renamer<'a> {
             Pat::View(_, inner, _) | Pat::As(_, inner, _) | Pat::Lazy(inner, _) | Pat::Bang(inner, _) | Pat::Sig(inner, _, _) => {
                 self.expand_wildcards(inner, wildcard_vars)
             }
-            Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) => {
+            Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Or(ps, _) => {
                 for x in ps {
                     self.expand_wildcards(x, wildcard_vars.as_deref_mut());
                 }
@@ -5293,7 +5315,7 @@ fn collect_pat_vars(p: &Pat, out: &mut Vec<(String, Loc)>) {
                 }
             }
         }
-        Pat::Tuple(ps, _) | Pat::List(ps, _) => ps.iter().for_each(|a| collect_pat_vars(a, out)),
+        Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Or(ps, _) => ps.iter().for_each(|a| collect_pat_vars(a, out)),
         Pat::As(v, inner, l) => {
             out.push((v.clone(), *l));
             collect_pat_vars(inner, out);
@@ -5499,7 +5521,7 @@ fn pat_to_expr(p: &Pat) -> Option<Expr> {
             dotdot: *dotdot,
             loc: *loc,
         },
-        Pat::Wild(_) | Pat::As(..) | Pat::View(..) | Pat::TyArg(..) => return None,
+        Pat::Wild(_) | Pat::As(..) | Pat::View(..) | Pat::Or(..) | Pat::TyArg(..) => return None,
     })
 }
 
@@ -5543,6 +5565,7 @@ fn subst_pat(p: &Pat, params: &[String], args: &[Pat]) -> Pat {
         },
         Pat::Tuple(ps, loc) => Pat::Tuple(ps.iter().map(s).collect(), *loc),
         Pat::List(ps, loc) => Pat::List(ps.iter().map(s).collect(), *loc),
+        Pat::Or(ps, loc) => Pat::Or(ps.iter().map(s).collect(), *loc),
         // A parameter bound by an as-pattern (`p@C{..}`): the argument pattern matches the
         // whole value too (ghc-lib-parser's `mi_mod_info@IfaceModInfo{..}`).
         Pat::As(v, q, loc) => match params.iter().position(|x| x == v) {
@@ -5707,6 +5730,11 @@ fn wild_tyvars_in_expr(e: &mut Expr, vars: &[String]) {
             wild_tyvars_in_expr(f, vars);
             wild_tyvars_in_expr(a, vars);
         }
+        Expr::OrPat(alts, _) => {
+            for a in alts {
+                wild_tyvars_in_expr(a, vars);
+            }
+        }
         Expr::TyApp(f, t, _) | Expr::Sig(f, t, _) => {
             wild_tyvars_in_expr(f, vars);
             wild_tyvars_in_type(t, vars, &mut Vec::new());
@@ -5799,7 +5827,7 @@ fn wild_tyvars_in_stmts(stmts: &mut [Stmt], vars: &[String]) {
 
 fn wild_tyvars_in_pat(p: &mut Pat, vars: &[String]) {
     match p {
-        Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) => {
+        Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Or(ps, _) => {
             ps.iter_mut().for_each(|x| wild_tyvars_in_pat(x, vars));
         }
         Pat::Rec { fields, .. } => {
@@ -5850,7 +5878,7 @@ fn pat_con_names(p: &Pat, out: &mut Vec<String>) {
             out.push(con.name.clone());
             fields.iter().filter_map(|(_, x)| x.as_ref()).for_each(|x| pat_con_names(x, out));
         }
-        Pat::Tuple(ps, _) | Pat::List(ps, _) => ps.iter().for_each(|x| pat_con_names(x, out)),
+        Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Or(ps, _) => ps.iter().for_each(|x| pat_con_names(x, out)),
         Pat::As(_, x, _) | Pat::Lazy(x, _) | Pat::Bang(x, _) | Pat::Sig(x, _, _) | Pat::View(_, x, _) => pat_con_names(x, out),
         Pat::OpChain(items, _) => {
             for it in items {

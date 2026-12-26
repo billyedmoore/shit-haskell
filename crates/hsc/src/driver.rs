@@ -2458,6 +2458,11 @@ impl Driver {
                     collect_vars(f, out);
                     collect_vars(a, out);
                 }
+                Expr::OrPat(alts, _) => {
+                    for a in alts {
+                        collect_vars(a, out);
+                    }
+                }
                 Expr::OpChain(items, _) => {
                     for it in items {
                         match it {

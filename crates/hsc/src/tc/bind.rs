@@ -1918,6 +1918,7 @@ fn qualify_pat(p: &Pat, module: &str) -> Pat {
         Pat::Con(c, ps, l) => Pat::Con(c.clone(), ps.iter().map(|x| qualify_pat(x, module)).collect(), *l),
         Pat::Tuple(ps, l) => Pat::Tuple(ps.iter().map(|x| qualify_pat(x, module)).collect(), *l),
         Pat::List(ps, l) => Pat::List(ps.iter().map(|x| qualify_pat(x, module)).collect(), *l),
+        Pat::Or(ps, l) => Pat::Or(ps.iter().map(|x| qualify_pat(x, module)).collect(), *l),
         Pat::Lazy(sub, l) => Pat::Lazy(Box::new(qualify_pat(sub, module)), *l),
         Pat::Bang(sub, l) => Pat::Bang(Box::new(qualify_pat(sub, module)), *l),
         Pat::Sig(sub, t, l) => Pat::Sig(Box::new(qualify_pat(sub, module)), t.clone(), *l),
@@ -2059,7 +2060,7 @@ fn collect_pat(p: &Pat, out: &mut HashSet<String>) {
             collect_expr(e, out);
             collect_pat(sub, out);
         }
-        Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) => ps.iter().for_each(|x| collect_pat(x, out)),
+        Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Or(ps, _) => ps.iter().for_each(|x| collect_pat(x, out)),
         Pat::As(_, sub, _) | Pat::Lazy(sub, _) | Pat::Bang(sub, _) | Pat::Sig(sub, _, _) => collect_pat(sub, out),
         Pat::Rec { fields, .. } => {
             for (_, s) in fields {
@@ -2090,6 +2091,11 @@ fn collect_expr(e: &Expr, out: &mut HashSet<String>) {
         Expr::ViewPat(f, p, _) => {
             collect_expr(f, out);
             collect_expr(p, out);
+        }
+        Expr::OrPat(alts, _) => {
+            for a in alts {
+                collect_expr(a, out);
+            }
         }
         Expr::OpChain(items, _) => {
             for it in items {

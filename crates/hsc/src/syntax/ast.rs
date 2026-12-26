@@ -437,6 +437,8 @@ pub enum Expr {
     AsPat(String, Box<Expr>, Loc),
     LazyPat(Box<Expr>, Loc),
     BangPat(Box<Expr>, Loc),
+    /// An or-pattern `(p1; p2; ...)`; only meaningful where a pattern is expected.
+    OrPat(Vec<Expr>, Loc),
     /// A Template Haskell quotation: 'e' `[| e |]`, 'T' `[|| e ||]` (with their expressions),
     /// 'd' `[d| .. |]`, 't' `[t| .. |]`, 'p' `[p| .. |]`.
     Quote(char, Option<Box<Expr>>, Loc),
@@ -483,6 +485,7 @@ impl Expr {
             | Expr::AsPat(_, _, l)
             | Expr::LazyPat(_, l)
             | Expr::BangPat(_, l)
+            | Expr::OrPat(_, l)
             | Expr::Quote(_, _, l)
             | Expr::QuoteType(_, l)
             | Expr::QuotePat(_, l)
@@ -522,6 +525,8 @@ pub enum Pat {
     Bang(Box<Pat>, Loc),
     Sig(Box<Pat>, Type, Loc),
     View(Box<Expr>, Box<Pat>, Loc),
+    /// Or-pattern `(p1; p2; ...)`.
+    Or(Vec<Pat>, Loc),
     /// Infix constructor patterns such as `x : xs`, resolved by fixity.
     OpChain(Vec<PatOpItem>, Loc),
     /// Template Haskell pattern splice `$(e)` or `$x` (and pattern quasi-quotations).

@@ -898,7 +898,9 @@ fn pat_binders(p: &Pat, out: &mut Vec<String>) {
             out.push(v.clone());
             pat_binders(x, out);
         }
-        Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) => ps.iter().for_each(|x| pat_binders(x, out)),
+        Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Or(ps, _) => {
+            ps.iter().for_each(|x| pat_binders(x, out))
+        }
         Pat::Rec { fields, .. } => {
             for (f, p) in fields {
                 match p {

@@ -547,7 +547,7 @@ fn splice_module_at(imports: Vec<Import>, before: Vec<Decl>, splices: &[Splice],
 fn push_pat_vars(p: &Pat, out: &mut Vec<String>, record_fields: Option<&RecordFields>) {
     match p {
         Pat::Var(v, _) => out.push(v.clone()),
-        Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) => {
+        Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Or(ps, _) => {
             for x in ps {
                 push_pat_vars(x, out, record_fields);
             }
@@ -791,7 +791,7 @@ fn collect_pat_refs(p: &Pat, out: &mut Vec<(QName, bool)>) {
                 }
             }
         }
-        Pat::Tuple(ps, _) | Pat::List(ps, _) => {
+        Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Or(ps, _) => {
             for x in ps {
                 collect_pat_refs(x, out);
             }
@@ -1201,7 +1201,7 @@ fn walk_pat(
         return;
     }
     match p {
-        Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) => {
+        Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Or(ps, _) => {
             for x in ps {
                 walk_pat(x, locals, rf, f);
             }
@@ -1252,6 +1252,11 @@ fn walk_expr_with(
         Expr::App(a, b) | Expr::ViewPat(a, b, _) => {
             walk_expr_with(a, locals, rf, f);
             walk_expr_with(b, locals, rf, f);
+        }
+        Expr::OrPat(alts, _) => {
+            for a in alts {
+                walk_expr_with(a, locals, rf, f);
+            }
         }
         Expr::TyApp(a, ty, _) | Expr::Sig(a, ty, _) => {
             walk_expr_with(a, locals, rf, f);

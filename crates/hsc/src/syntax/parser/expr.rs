@@ -498,13 +498,51 @@ impl Parser {
         Expr::TyApp(Box::new(Expr::Var(from_label, loc)), Type::Lit(Lit::Str(label), loc), loc)
     }
 
+    /// `OverloadedRecordUpdate`: `setField @"field"` (unqualified, requiring `RebindableSyntax`).
+    fn mk_set_field(&self, field: String, loc: Loc) -> Expr {
+        Expr::TyApp(
+            Box::new(Expr::Var(QName::unqual("setField"), loc)),
+            Type::Lit(Lit::Str(field), loc),
+            loc,
+        )
+    }
+
+    /// Desugar an overloaded record update along a dotted field chain `f1.f2... = val`.
+    fn apply_nested_set(&self, target: Expr, chain: &[String], val: Expr, floc: Loc, depth: usize) -> Expr {
+        match chain {
+            [] => target,
+            [field] => Expr::App(
+                Box::new(Expr::App(Box::new(self.mk_set_field(field.clone(), floc)), Box::new(target))),
+                Box::new(val),
+            ),
+            [head, tail @ ..] => {
+                let tmp = format!("oru%{depth}");
+                let tmp_ref = Expr::Var(QName::unqual(tmp.clone()), floc);
+                let inner_target = Expr::App(Box::new(self.mk_get_field(head.clone(), floc)), Box::new(tmp_ref.clone()));
+                let inner_upd = self.apply_nested_set(inner_target, tail, val, floc, depth + 1);
+                let body = Expr::App(
+                    Box::new(Expr::App(Box::new(self.mk_set_field(head.clone(), floc)), Box::new(tmp_ref))),
+                    Box::new(inner_upd),
+                );
+                let decl = Decl::PatBind {
+                    pat: Pat::Var(tmp, floc),
+                    rhs: Rhs { body: Body::Plain(target), wheres: Vec::new() },
+                    loc: floc,
+                };
+                Expr::Let(vec![decl], Box::new(body), floc)
+            }
+        }
+    }
+
     /// `C { f = e, g, .. }` construction, or `e { f = e }` update.
     fn record_braces(&mut self, e: Expr) -> PResult<Expr> {
         let loc = e.loc();
+        let is_con = matches!(e, Expr::Con(..));
+        let overloaded_upd = !is_con && self.exts.is_on("OverloadedRecordUpdate");
         self.bump();
         // Record braces open an explicit layout context, as in GHC.
         self.ctx.push(super::Ctx::Explicit);
-        let mut fields = Vec::new();
+        let mut fields: Vec<(QName, Vec<String>, Option<Expr>, Loc)> = Vec::new();
         let mut dotdot = false;
         loop {
             if self.at_special('}') {
@@ -515,7 +553,25 @@ impl Parser {
                 self.bump();
                 dotdot = true;
             } else {
+                let floc = self.loc();
                 let f = self.qvar()?;
+                let mut subs = Vec::new();
+                if overloaded_upd {
+                    while self.real()
+                        && self.at_varsym(".")
+                        && !self.raw().space_before
+                        && !self.raw().space_after
+                        && matches!(self.peek_raw(1), Tok::VarId(_))
+                    {
+                        self.bump();
+                        let sub = match self.tok().clone() {
+                            Tok::VarId(s) => s,
+                            _ => return self.unexpected(),
+                        };
+                        self.bump();
+                        subs.push(sub);
+                    }
+                }
                 let val = if self.at_res(ROp::Eq) {
                     self.bump();
                     // In a pattern, a field may be a view pattern (`C { f = view -> p }`).
@@ -523,7 +579,7 @@ impl Parser {
                 } else {
                     None
                 };
-                fields.push((f, val));
+                fields.push((f, subs, val, floc));
             }
             if self.at_special(',') {
                 self.bump();
@@ -536,7 +592,7 @@ impl Parser {
         match e {
             Expr::Con(con, _) => Ok(Expr::RecCon {
                 con,
-                fields,
+                fields: fields.into_iter().map(|(f, _, v, _)| (f, v)).collect(),
                 dotdot,
                 loc,
             }),
@@ -544,7 +600,49 @@ impl Parser {
                 if dotdot {
                     return self.err("record wildcard in update");
                 }
-                Ok(Expr::RecUpd(Box::new(other), fields, loc))
+                if overloaded_upd && !fields.is_empty() {
+                    if !self.exts.is_on("RebindableSyntax") {
+                        return Err(ParseError {
+                            line: loc.line,
+                            col: loc.col,
+                            msg: "OverloadedRecordUpdate cannot be used without RebindableSyntax".into(),
+                        });
+                    }
+                    let mut acc = other;
+                    for (f, subs, val, floc) in fields {
+                        if f.qual.is_some() {
+                            return Err(ParseError {
+                                line: floc.line,
+                                col: floc.col,
+                                msg: "Illegal qualified field name in overloaded record update".into(),
+                            });
+                        }
+                        let rhs = match val {
+                            Some(v) => v,
+                            None => {
+                                if !subs.is_empty() {
+                                    return Err(ParseError {
+                                        line: floc.line,
+                                        col: floc.col,
+                                        msg: "Record punning is not allowed on nested fields".into(),
+                                    });
+                                }
+                                self.require_ext("NamedFieldPuns")?;
+                                Expr::Var(QName::unqual(f.name.clone()), floc)
+                            }
+                        };
+                        let mut chain = Vec::with_capacity(1 + subs.len());
+                        chain.push(f.name);
+                        chain.extend(subs);
+                        acc = self.apply_nested_set(acc, &chain, rhs, floc, 0);
+                    }
+                    return Ok(acc);
+                }
+                Ok(Expr::RecUpd(
+                    Box::new(other),
+                    fields.into_iter().map(|(f, _, v, _)| (f, v)).collect(),
+                    loc,
+                ))
             }
         }
     }
@@ -1037,6 +1135,9 @@ impl Parser {
         if self.at_special(',') {
             return self.tuple_rest(vec![Some(first)], loc);
         }
+        if self.at_special(';') {
+            return self.or_pat_rest(vec![first], loc);
+        }
         if self.at_res(ROp::RArrow) {
             // ViewPatterns: `(f -> p)`, converted to a pattern by `expr_to_pat`.
             self.bump();
@@ -1046,11 +1147,32 @@ impl Parser {
             if self.at_special(',') {
                 return self.tuple_rest(vec![Some(view)], loc);
             }
+            // The first alternative of an or-pattern: `(f -> p; g -> q)`.
+            if self.at_special(';') {
+                return self.or_pat_rest(vec![view], loc);
+            }
             self.expect_special(')')?;
             return Ok(view);
         }
         self.expect_special(')')?;
         Ok(first)
+    }
+
+    /// Alternatives of a parenthesised or-pattern `(p1; p2; ...)` after the first.
+    fn or_pat_rest(&mut self, mut alts: Vec<Expr>, loc: Loc) -> PResult<Expr> {
+        if !self.exts.is_on("OrPatterns") {
+            return Err(ParseError {
+                line: loc.line,
+                col: loc.col,
+                msg: "Illegal or-pattern\nEnable OrPatterns to use or-patterns.".into(),
+            });
+        }
+        while self.at_special(';') {
+            self.bump();
+            alts.push(self.list_elem()?);
+        }
+        self.expect_special(')')?;
+        Ok(Expr::OrPat(alts, loc))
     }
 
     /// The operator token at the cursor, without consuming it, if any.
@@ -1685,7 +1807,7 @@ fn pat_free_vars(p: &Pat, bound: &std::collections::HashSet<String>, free: &mut 
             pat_free_vars(inner, bound, free);
         }
         Pat::Splice(e, _) => expr_free_vars(e, bound, free),
-        Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) => {
+        Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Or(ps, _) => {
             for x in ps {
                 pat_free_vars(x, bound, free);
             }
@@ -1726,6 +1848,11 @@ fn expr_free_vars(e: &Expr, bound: &std::collections::HashSet<String>, free: &mu
         }
         Expr::TyApp(f, _, _) | Expr::Sig(f, _, _) | Expr::AsPat(_, f, _) | Expr::LazyPat(f, _) | Expr::BangPat(f, _) | Expr::Splice(_, f, _) => {
             expr_free_vars(f, bound, free);
+        }
+        Expr::OrPat(alts, _) => {
+            for a in alts {
+                expr_free_vars(a, bound, free);
+            }
         }
         Expr::OpChain(items, _) => {
             for it in items {
