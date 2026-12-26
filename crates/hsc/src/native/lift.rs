@@ -227,10 +227,10 @@ impl<'a, 'b> Lifter<'a, 'b> {
                     if !binds.iter().any(|(_, r)| matches!(r, Core::Lam(..))) {
                         break;
                     }
-                    let let_param_kinds = infer_let_param_kinds(binds, body, env, self.numeric);
+                    let mut cached_kinds: Option<Vec<Vec<u8>>> = None;
                     let mut lifted_idx = None;
                     for i in 0..binds.len() {
-                        if self.try_lift_binding(binds, body, i, env, &let_param_kinds[i]) {
+                        if self.try_lift_binding(binds, body, i, env, &mut cached_kinds) {
                             lifted_idx = Some(i);
                             break;
                         }
@@ -239,7 +239,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
                         binds.remove(i);
                         continue;
                     }
-                    if binds.len() >= 2 && self.try_lift_group(binds, body, env, &let_param_kinds) {
+                    if binds.len() >= 2 && self.try_lift_group(binds, body, env, &mut cached_kinds) {
                         continue;
                     }
                     break;
@@ -276,8 +276,8 @@ impl<'a, 'b> Lifter<'a, 'b> {
         binds: &mut [(String, Core)],
         body: &mut Core,
         idx: usize,
-        env: &HashMap<String, u8>,
-        inferred_param_kinds: &[u8],
+        env: &mut HashMap<String, u8>,
+        cached_kinds: &mut Option<Vec<Vec<u8>>>,
     ) -> bool {
         let name = &binds[idx].0;
         let rhs = &binds[idx].1;
@@ -351,6 +351,8 @@ impl<'a, 'b> Lifter<'a, 'b> {
 
         // Use the cross-sibling fixpoint numeric kinds (clamped by `min_arity`), then infer return
         // kind under the converged environment.
+        let let_param_kinds = cached_kinds.get_or_insert_with(|| infer_let_param_kinds(binds, body, env, self.numeric));
+        let inferred_param_kinds = &let_param_kinds[idx];
         let min_arity = rec_min_arity.min(ext_min_arity);
         let param_kinds: Vec<u8> = (0..arity)
             .map(|j| if j < min_arity { inferred_param_kinds.get(j).copied().unwrap_or(0) } else { 0 })
@@ -368,7 +370,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
                 body_env.insert((*p).to_string(), param_kinds[j]);
             }
         }
-        let ret_kind = infer_return_kind_multi(inner, &[(name.as_str(), arity)], &body_env, self.numeric);
+        let ret_kind = infer_return_kind_multi(inner, &[(name.as_str(), arity)], &mut body_env, self.numeric);
 
         // Allocate fresh unique top-level name.
         *self.next_id += 1;
@@ -447,8 +449,8 @@ impl<'a, 'b> Lifter<'a, 'b> {
         &mut self,
         binds: &mut Vec<(String, Core)>,
         body: &mut Core,
-        env: &HashMap<String, u8>,
-        let_param_kinds: &[Vec<u8>],
+        env: &mut HashMap<String, u8>,
+        cached_kinds: &mut Option<Vec<Vec<u8>>>,
     ) -> bool {
         let n = binds.len();
         let mut in_group: Vec<bool> = binds.iter().map(|(_, r)| split_lambdas(r).0.len() > 0).collect();
@@ -534,6 +536,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
         }
         // Use the sound cross-sibling fixpoint numeric kinds for every member (including members
         // called only internally by other group members), clamped by each member's `min_arity`.
+        let let_param_kinds = cached_kinds.get_or_insert_with(|| infer_let_param_kinds(binds, body, env, self.numeric));
         let cand: Vec<Vec<u8>> = members
             .iter()
             .enumerate()
@@ -556,7 +559,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
         // ignoring self-calls only.
         let group_sig: Vec<(&str, usize)> =
             members.iter().enumerate().map(|(mi, &idx)| (binds[idx].0.as_str(), arities[mi])).collect();
-        let member_envs: Vec<HashMap<String, u8>> = members
+        let mut member_envs: Vec<HashMap<String, u8>> = members
             .iter()
             .enumerate()
             .map(|(mi, &idx)| {
@@ -581,7 +584,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
         let mut group_ok = true;
         for (mi, &idx) in members.iter().enumerate() {
             let (_, cinner) = split_lambdas(&binds[idx].1);
-            match infer_return_kind_raw(cinner, &group_sig, &member_envs[mi], self.numeric) {
+            match infer_return_kind_raw(cinner, &group_sig, &mut member_envs[mi], self.numeric) {
                 RetKind::SelfOrFail => {}
                 RetKind::Unknown => {
                     group_ok = false;
@@ -605,7 +608,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
                 .enumerate()
                 .map(|(mi, &idx)| {
                     let (_, cinner) = split_lambdas(&binds[idx].1);
-                    infer_return_kind_multi(cinner, &[(binds[idx].0.as_str(), arities[mi])], &member_envs[mi], self.numeric)
+                    infer_return_kind_multi(cinner, &[(binds[idx].0.as_str(), arities[mi])], &mut member_envs[mi], self.numeric)
                 })
                 .collect()
         };
@@ -1130,26 +1133,9 @@ fn subst_lifted_params_first(e: &mut Core, from: &str, to: &str, arity: usize, f
     }
 }
 
-/// Soundly determines whether `e` is guaranteed to evaluate to an `INT`/`WORD` (`NUM_INT`),
-/// `CHAR` (`NUM_CHAR`), or `DOUBLE` (`NUM_DOUBLE`) value, or `0` if unknown.
 /// Updates `env` with monomorphic numeric field kinds from `numeric.params` for a constructor
-/// pattern `Alt::Con(con, fields, _)` (removing shadowed bindings for non-numeric fields).
-fn bind_con_field_kinds(
-    env: &mut HashMap<String, u8>,
-    con: &str,
-    fields: &[String],
-    numeric: &NumericView<'_>,
-) {
-    let con_params = numeric.get_params(con).filter(|np| np.len() == fields.len());
-    for (i, f) in fields.iter().enumerate() {
-        if let Some(k) = con_params.and_then(|np| np.get(i).copied()).filter(|&k| k != 0) {
-            env.insert(f.clone(), k);
-        } else {
-            env.remove(f);
-        }
-    }
-}
-
+/// pattern `Alt::Con(con, fields, _)` (removing shadowed bindings for non-numeric fields),
+/// recording previous entries in `saved` for restoration.
 fn bind_con_field_kinds_undo(
     env: &mut HashMap<String, u8>,
     con: &str,
@@ -1168,7 +1154,21 @@ fn bind_con_field_kinds_undo(
     }
 }
 
-fn expr_kind(e: &Core, env: &HashMap<String, u8>, numeric: &NumericView<'_>) -> u8 {
+fn expr_kind(e: &Core, env: &mut HashMap<String, u8>, numeric: &NumericView<'_>) -> u8 {
+    let mut budget = 32usize;
+    expr_kind_bounded(e, env, numeric, &mut budget)
+}
+
+fn expr_kind_bounded(
+    e: &Core,
+    env: &mut HashMap<String, u8>,
+    numeric: &NumericView<'_>,
+    budget: &mut usize,
+) -> u8 {
+    if *budget == 0 {
+        return 0;
+    }
+    *budget -= 1;
     match e {
         Core::Lit(Lit::Int(_)) => NUM_INT,
         Core::Lit(Lit::Char(_)) => NUM_CHAR,
@@ -1179,9 +1179,9 @@ fn expr_kind(e: &Core, env: &HashMap<String, u8>, numeric: &NumericView<'_>) -> 
             if let Some(k) = prim_numeric_result_kind(p) {
                 k
             } else if p == "seq" && args.len() == 2 {
-                expr_kind(&args[1], env, numeric)
+                expr_kind_bounded(&args[1], env, numeric, budget)
             } else if SAFE_IDENTITY_PRIMS.contains(&p.as_str()) && args.len() == 1 {
-                expr_kind(&args[0], env, numeric)
+                expr_kind_bounded(&args[0], env, numeric, budget)
             } else {
                 0
             }
@@ -1198,68 +1198,84 @@ fn expr_kind(e: &Core, env: &HashMap<String, u8>, numeric: &NumericView<'_>) -> 
             0
         }
         Core::Let(binds, body) => {
-            let mut inner_env = env.clone();
+            let mut saved = Vec::with_capacity(binds.len());
             for (n, _) in binds {
-                inner_env.remove(n);
+                saved.push((n.clone(), env.remove(n)));
             }
             for (n, r) in binds {
-                if !mentions(r, n) {
-                    let k = expr_kind(r, &inner_env, numeric);
+                if !matches!(r, Core::Lam(..)) && !mentions(r, n) {
+                    let k = expr_kind_bounded(r, env, numeric, budget);
                     if k != 0 {
-                        inner_env.insert(n.clone(), k);
+                        env.insert(n.clone(), k);
                     }
                 }
             }
-            expr_kind(body, &inner_env, numeric)
+            let res = expr_kind_bounded(body, env, numeric, budget);
+            restore_env(env, saved);
+            res
         }
         Core::Case(scrut, binder, alts) => {
-            let sk = expr_kind(scrut, env, numeric);
-            let mut base_env = env.clone();
-            if sk != 0 {
-                base_env.insert(binder.clone(), sk);
+            let sk = expr_kind_bounded(scrut, env, numeric, budget);
+            let prev_b = if sk != 0 {
+                env.insert(binder.clone(), sk)
             } else {
-                base_env.remove(binder);
-            }
+                env.remove(binder)
+            };
             let mut merged: Option<u8> = None;
+            let mut failed = false;
             for alt in alts {
-                let (b, aenv) = match alt {
+                let k = match alt {
                     Alt::Con(con, fs, b) => {
-                        let mut e = base_env.clone();
-                        bind_con_field_kinds(&mut e, con, fs, numeric);
-                        (b, e)
+                        if matches!(b, Core::Fail(_)) {
+                            continue;
+                        }
+                        let mut saved_fs = Vec::with_capacity(fs.len());
+                        bind_con_field_kinds_undo(env, con, fs, numeric, &mut saved_fs);
+                        let res = expr_kind_bounded(b, env, numeric, budget);
+                        restore_env(env, saved_fs);
+                        res
                     }
                     Alt::Lit(lit, b) => {
-                        let mut e = base_env.clone();
-                        match lit {
-                            Lit::Int(_) => {
-                                e.insert(binder.clone(), NUM_INT);
-                            }
-                            Lit::Char(_) => {
-                                e.insert(binder.clone(), NUM_CHAR);
-                            }
-                            Lit::Double(_) => {
-                                e.insert(binder.clone(), NUM_DOUBLE);
-                            }
-                            _ => {}
+                        if matches!(b, Core::Fail(_)) {
+                            continue;
                         }
-                        (b, e)
+                        let lit_k = match lit {
+                            Lit::Int(_) => NUM_INT,
+                            Lit::Char(_) => NUM_CHAR,
+                            Lit::Double(_) => NUM_DOUBLE,
+                            _ => 0,
+                        };
+                        if lit_k != 0 {
+                            let prev_lit = env.insert(binder.clone(), lit_k);
+                            let res = expr_kind_bounded(b, env, numeric, budget);
+                            restore_one(env, binder, prev_lit);
+                            res
+                        } else {
+                            expr_kind_bounded(b, env, numeric, budget)
+                        }
                     }
-                    Alt::Default(b) => (b, base_env.clone()),
+                    Alt::Default(b) => {
+                        if matches!(b, Core::Fail(_)) {
+                            continue;
+                        }
+                        expr_kind_bounded(b, env, numeric, budget)
+                    }
                 };
-                if matches!(b, Core::Fail(_)) {
-                    continue;
-                }
-                let k = expr_kind(b, &aenv, numeric);
                 if k == 0 {
-                    return 0;
+                    failed = true;
+                    break;
                 }
                 match merged {
                     None => merged = Some(k),
                     Some(prev) if prev == k => {}
-                    Some(_) => return 0,
+                    Some(_) => {
+                        failed = true;
+                        break;
+                    }
                 }
             }
-            merged.unwrap_or(0)
+            restore_one(env, binder, prev_b);
+            if failed { 0 } else { merged.unwrap_or(0) }
         }
     }
 }
@@ -1274,7 +1290,7 @@ fn expr_kind(e: &Core, env: &HashMap<String, u8>, numeric: &NumericView<'_>) -> 
 fn infer_let_param_kinds(
     binds: &[(String, Core)],
     body: &Core,
-    env: &HashMap<String, u8>,
+    env: &mut HashMap<String, u8>,
     numeric: &NumericView<'_>,
 ) -> Vec<Vec<u8>> {
     let n = binds.len();
@@ -1285,18 +1301,18 @@ fn infer_let_param_kinds(
         arities.push(split_lambdas(rhs).0.len());
     }
 
-    let mut root_env = env.clone();
+    let mut saved_outer = Vec::with_capacity(n);
     for (name, _) in binds {
-        root_env.remove(name);
+        saved_outer.push((name.clone(), env.remove(name)));
     }
-    // Propagate non-recursive non-lambda numeric bindings in `binds` into `root_env`.
+    // Propagate non-recursive non-lambda numeric bindings in `binds` into `env`.
     for _ in 0..2 {
         let mut added = false;
         for (i, (name, rhs)) in binds.iter().enumerate() {
-            if arities[i] == 0 && !root_env.contains_key(name) && !mentions(rhs, name) {
-                let k = expr_kind(rhs, &root_env, numeric);
+            if arities[i] == 0 && !env.contains_key(name) && !mentions(rhs, name) {
+                let k = expr_kind(rhs, env, numeric);
                 if k != 0 {
-                    root_env.insert(name.clone(), k);
+                    env.insert(name.clone(), k);
                     added = true;
                 }
             }
@@ -1411,7 +1427,7 @@ fn infer_let_param_kinds(
                 }
                 for (name, rhs) in inner_binds {
                     changed |= scan(rhs, target_map, arities, env, shadowed, numeric, reached, state);
-                    if !mentions(rhs, name) {
+                    if !matches!(rhs, Core::Lam(..)) && !mentions(rhs, name) {
                         let k = expr_kind(rhs, env, numeric);
                         if k != 0 {
                             env.insert(name.clone(), k);
@@ -1501,12 +1517,11 @@ fn infer_let_param_kinds(
     }
 
     // Seed from `body` and every non-lambda binding in `binds`.
-    let mut work_env = root_env.clone();
     let mut shadowed: HashMap<&str, usize> = HashMap::default();
-    scan(body, &target_map, &arities, &mut work_env, &mut shadowed, numeric, &mut reached, &mut state);
+    scan(body, &target_map, &arities, env, &mut shadowed, numeric, &mut reached, &mut state);
     for (i, (_, rhs)) in binds.iter().enumerate() {
         if arities[i] == 0 {
-            scan(rhs, &target_map, &arities, &mut work_env, &mut shadowed, numeric, &mut reached, &mut state);
+            scan(rhs, &target_map, &arities, env, &mut shadowed, numeric, &mut reached, &mut state);
         }
     }
 
@@ -1522,8 +1537,8 @@ fn infer_let_param_kinds(
             let mut shad_params: Vec<&str> = Vec::new();
             for (j, &p) in params.iter().enumerate() {
                 let prev = match state[i][j] {
-                    Some(k) if k != 0 => work_env.insert(p.to_string(), k),
-                    _ => work_env.remove(p),
+                    Some(k) if k != 0 => env.insert(p.to_string(), k),
+                    _ => env.remove(p),
                 };
                 saved_params.push((p.to_string(), prev));
                 if target_map.contains_key(p) {
@@ -1531,7 +1546,7 @@ fn infer_let_param_kinds(
                     shad_params.push(p);
                 }
             }
-            changed |= scan(inner, &target_map, &arities, &mut work_env, &mut shadowed, numeric, &mut reached, &mut state);
+            changed |= scan(inner, &target_map, &arities, env, &mut shadowed, numeric, &mut reached, &mut state);
             for s in shad_params {
                 let c = shadowed.get_mut(s).unwrap();
                 *c -= 1;
@@ -1539,12 +1554,14 @@ fn infer_let_param_kinds(
                     shadowed.remove(s);
                 }
             }
-            restore_env(&mut work_env, saved_params);
+            restore_env(env, saved_params);
         }
         if !changed {
             break;
         }
     }
+
+    restore_env(env, saved_outer);
 
     state
         .into_iter()
@@ -1570,7 +1587,7 @@ enum RetKind {
 fn infer_return_kind_raw(
     e: &Core,
     ignored_calls: &[(&str, usize)],
-    env: &HashMap<String, u8>,
+    env: &mut HashMap<String, u8>,
     numeric: &NumericView<'_>,
 ) -> RetKind {
     match e {
@@ -1592,67 +1609,82 @@ fn infer_return_kind_raw(
             infer_return_kind_raw(&args[0], ignored_calls, env, numeric)
         }
         Core::Let(binds, body) => {
-            let mut inner_env = env.clone();
+            let mut saved = Vec::with_capacity(binds.len());
             for (n, _) in binds {
-                inner_env.remove(n);
+                saved.push((n.clone(), env.remove(n)));
             }
             for (n, r) in binds {
-                if !mentions(r, n) {
-                    let k = expr_kind(r, &inner_env, numeric);
+                if !matches!(r, Core::Lam(..)) && !mentions(r, n) {
+                    let k = expr_kind(r, env, numeric);
                     if k != 0 {
-                        inner_env.insert(n.clone(), k);
+                        env.insert(n.clone(), k);
                     }
                 }
             }
-            infer_return_kind_raw(body, ignored_calls, &inner_env, numeric)
+            let res = infer_return_kind_raw(body, ignored_calls, env, numeric);
+            restore_env(env, saved);
+            res
         }
         Core::Case(scrut, binder, alts) => {
             let sk = expr_kind(scrut, env, numeric);
-            let mut base_env = env.clone();
-            if sk != 0 {
-                base_env.insert(binder.clone(), sk);
+            let prev_b = if sk != 0 {
+                env.insert(binder.clone(), sk)
             } else {
-                base_env.remove(binder);
-            }
+                env.remove(binder)
+            };
             let mut merged: Option<u8> = None;
+            let mut unknown = false;
             for alt in alts {
-                let (b, aenv) = match alt {
+                let r = match alt {
                     Alt::Con(con, fs, b) => {
-                        let mut e = base_env.clone();
-                        bind_con_field_kinds(&mut e, con, fs, numeric);
-                        (b, e)
+                        let mut saved_fs = Vec::with_capacity(fs.len());
+                        bind_con_field_kinds_undo(env, con, fs, numeric, &mut saved_fs);
+                        let res = infer_return_kind_raw(b, ignored_calls, env, numeric);
+                        restore_env(env, saved_fs);
+                        res
                     }
                     Alt::Lit(lit, b) => {
-                        let mut e = base_env.clone();
-                        match lit {
-                            Lit::Int(_) => {
-                                e.insert(binder.clone(), NUM_INT);
-                            }
-                            Lit::Char(_) => {
-                                e.insert(binder.clone(), NUM_CHAR);
-                            }
-                            Lit::Double(_) => {
-                                e.insert(binder.clone(), NUM_DOUBLE);
-                            }
-                            _ => {}
+                        let lit_k = match lit {
+                            Lit::Int(_) => NUM_INT,
+                            Lit::Char(_) => NUM_CHAR,
+                            Lit::Double(_) => NUM_DOUBLE,
+                            _ => 0,
+                        };
+                        if lit_k != 0 {
+                            let prev_lit = env.insert(binder.clone(), lit_k);
+                            let res = infer_return_kind_raw(b, ignored_calls, env, numeric);
+                            restore_one(env, binder, prev_lit);
+                            res
+                        } else {
+                            infer_return_kind_raw(b, ignored_calls, env, numeric)
                         }
-                        (b, e)
                     }
-                    Alt::Default(b) => (b, base_env.clone()),
+                    Alt::Default(b) => infer_return_kind_raw(b, ignored_calls, env, numeric),
                 };
-                match infer_return_kind_raw(b, ignored_calls, &aenv, numeric) {
+                match r {
                     RetKind::SelfOrFail => {}
-                    RetKind::Unknown => return RetKind::Unknown,
+                    RetKind::Unknown => {
+                        unknown = true;
+                        break;
+                    }
                     RetKind::Kind(k) => match merged {
                         None => merged = Some(k),
                         Some(prev) if prev == k => {}
-                        Some(_) => return RetKind::Unknown,
+                        Some(_) => {
+                            unknown = true;
+                            break;
+                        }
                     },
                 }
             }
-            match merged {
-                Some(k) => RetKind::Kind(k),
-                None => RetKind::SelfOrFail,
+            restore_one(env, binder, prev_b);
+            if unknown {
+                RetKind::Unknown
+            } else {
+                match merged {
+                    Some(k) => RetKind::Kind(k),
+                    None => RetKind::SelfOrFail,
+                }
             }
         }
         _ => {
@@ -1665,7 +1697,7 @@ fn infer_return_kind_raw(
 fn infer_return_kind_multi(
     e: &Core,
     ignored_calls: &[(&str, usize)],
-    env: &HashMap<String, u8>,
+    env: &mut HashMap<String, u8>,
     numeric: &NumericView<'_>,
 ) -> u8 {
     match infer_return_kind_raw(e, ignored_calls, env, numeric) {

@@ -6614,8 +6614,9 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
         return;
     }
     let mut arities: HashMap<&str, usize> = crate::fx::map_with_capacity(binds.len());
-    let mut bodies: HashMap<&str, (Vec<&str>, &Core)> = crate::fx::map_with_capacity(binds.len());
-    for b in binds {
+    let mut bind_idx: HashMap<&str, usize> = crate::fx::map_with_capacity(binds.len());
+    let mut bodies: Vec<(Vec<&str>, &Core)> = Vec::with_capacity(binds.len());
+    for (idx, b) in binds.iter().enumerate() {
         let mut params = Vec::new();
         let mut cur = &b.body;
         while let Core::Lam(p, inner) = cur {
@@ -6623,19 +6624,23 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
             cur = inner;
         }
         arities.insert(b.name.as_str(), params.len());
-        bodies.insert(b.name.as_str(), (params, cur));
+        bind_idx.insert(b.name.as_str(), idx);
+        bodies.push((params, cur));
     }
 
     let mut escaped: crate::fx::FxHashSet<&str> = crate::fx::FxHashSet::default();
     let mut has_non_self_caller: crate::fx::FxHashSet<&str> = crate::fx::FxHashSet::default();
 
+    #[allow(clippy::too_many_arguments)]
     fn find_escape<'a>(
         e: &'a Core,
         caller: &'a str,
         arities: &HashMap<&'a str, usize>,
+        bind_idx: &HashMap<&'a str, usize>,
         shadowed: &mut HashMap<&'a str, usize>,
         escaped: &mut crate::fx::FxHashSet<&'a str>,
         has_non_self: &mut crate::fx::FxHashSet<&'a str>,
+        callees: &mut Vec<usize>,
     ) {
         match e {
             Core::Var(v) => {
@@ -6654,25 +6659,28 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                             if ar > 0 && args.len() >= ar {
                                 if k != caller {
                                     has_non_self.insert(k);
+                                    if let Some(&gi) = bind_idx.get(k) {
+                                        callees.push(gi);
+                                    }
                                 }
                             } else {
                                 escaped.insert(k);
                             }
                             for a in args {
-                                find_escape(a, caller, arities, shadowed, escaped, has_non_self);
+                                find_escape(a, caller, arities, bind_idx, shadowed, escaped, has_non_self, callees);
                             }
                             return;
                         }
                     }
                 }
-                find_escape(f, caller, arities, shadowed, escaped, has_non_self);
+                find_escape(f, caller, arities, bind_idx, shadowed, escaped, has_non_self, callees);
                 for a in args {
-                    find_escape(a, caller, arities, shadowed, escaped, has_non_self);
+                    find_escape(a, caller, arities, bind_idx, shadowed, escaped, has_non_self, callees);
                 }
             }
             Core::Lam(x, b) => {
                 *shadowed.entry(x.as_str()).or_default() += 1;
-                find_escape(b, caller, arities, shadowed, escaped, has_non_self);
+                find_escape(b, caller, arities, bind_idx, shadowed, escaped, has_non_self, callees);
                 *shadowed.get_mut(x.as_str()).unwrap() -= 1;
             }
             Core::Let(bs, body) => {
@@ -6680,15 +6688,15 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                     *shadowed.entry(n.as_str()).or_default() += 1;
                 }
                 for (_, r) in bs {
-                    find_escape(r, caller, arities, shadowed, escaped, has_non_self);
+                    find_escape(r, caller, arities, bind_idx, shadowed, escaped, has_non_self, callees);
                 }
-                find_escape(body, caller, arities, shadowed, escaped, has_non_self);
+                find_escape(body, caller, arities, bind_idx, shadowed, escaped, has_non_self, callees);
                 for (n, _) in bs {
                     *shadowed.get_mut(n.as_str()).unwrap() -= 1;
                 }
             }
             Core::Case(s, b, alts) => {
-                find_escape(s, caller, arities, shadowed, escaped, has_non_self);
+                find_escape(s, caller, arities, bind_idx, shadowed, escaped, has_non_self, callees);
                 *shadowed.entry(b.as_str()).or_default() += 1;
                 for alt in alts {
                     match alt {
@@ -6696,13 +6704,13 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                             for v in vars {
                                 *shadowed.entry(v.as_str()).or_default() += 1;
                             }
-                            find_escape(body, caller, arities, shadowed, escaped, has_non_self);
+                            find_escape(body, caller, arities, bind_idx, shadowed, escaped, has_non_self, callees);
                             for v in vars {
                                 *shadowed.get_mut(v.as_str()).unwrap() -= 1;
                             }
                         }
                         Alt::Lit(_, body) | Alt::Default(body) => {
-                            find_escape(body, caller, arities, shadowed, escaped, has_non_self);
+                            find_escape(body, caller, arities, bind_idx, shadowed, escaped, has_non_self, callees);
                         }
                     }
                 }
@@ -6710,25 +6718,49 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
             }
             Core::Con(_, args) | Core::Prim(_, args) => {
                 for a in args {
-                    find_escape(a, caller, arities, shadowed, escaped, has_non_self);
+                    find_escape(a, caller, arities, bind_idx, shadowed, escaped, has_non_self, callees);
                 }
             }
         }
     }
 
-    let escape_parts = crate::pool::par_map_chunks(binds, 64, 256, |_, chunk| {
+    let escape_parts = crate::pool::par_map_chunks(binds, 64, 256, |base, chunk| {
         let mut l_escaped: crate::fx::FxHashSet<&str> = crate::fx::FxHashSet::default();
         let mut l_has_non_self: crate::fx::FxHashSet<&str> = crate::fx::FxHashSet::default();
         let mut shadowed: HashMap<&str, usize> = HashMap::default();
-        for b in chunk {
+        let mut chunk_callees: Vec<(usize, Vec<usize>)> = Vec::with_capacity(chunk.len());
+        for (offset, b) in chunk.iter().enumerate() {
             shadowed.clear();
-            find_escape(&b.body, b.name.as_str(), &arities, &mut shadowed, &mut l_escaped, &mut l_has_non_self);
+            let mut cs = Vec::new();
+            find_escape(
+                &b.body,
+                b.name.as_str(),
+                &arities,
+                &bind_idx,
+                &mut shadowed,
+                &mut l_escaped,
+                &mut l_has_non_self,
+                &mut cs,
+            );
+            if !cs.is_empty() {
+                cs.sort_unstable();
+                cs.dedup();
+                chunk_callees.push((base + offset, cs));
+            }
         }
-        (l_escaped, l_has_non_self)
+        (l_escaped, l_has_non_self, chunk_callees)
     });
-    for (le, lh) in escape_parts {
+    let mut callees_of: Vec<Vec<usize>> = vec![Vec::new(); binds.len()];
+    let mut callers_of: Vec<Vec<usize>> = vec![Vec::new(); binds.len()];
+    for (le, lh, cc) in escape_parts {
         escaped.extend(le);
         has_non_self_caller.extend(lh);
+        for (caller_idx, cs) in cc {
+            for &callee_idx in &cs {
+                callers_of[callee_idx].push(caller_idx);
+            }
+            callees_of[caller_idx] = cs;
+        }
     }
 
     fn safe_identity(p: &str) -> bool {
@@ -6763,21 +6795,34 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
         env: &mut HashMap<&'a str, Option<u8>>,
         numeric: &NumericParams,
         unboxed: &UnboxedCons,
-        depth: u8,
+        join_memo: &mut HashMap<usize, bool>,
     ) -> Option<u8> {
-        if depth > 24 {
+        let mut budget = 32usize;
+        expr_kind_opt_bounded(e, env, numeric, unboxed, join_memo, &mut budget)
+    }
+
+    fn expr_kind_opt_bounded<'a>(
+        e: &'a Core,
+        env: &mut HashMap<&'a str, Option<u8>>,
+        numeric: &NumericParams,
+        unboxed: &UnboxedCons,
+        join_memo: &mut HashMap<usize, bool>,
+        budget: &mut usize,
+    ) -> Option<u8> {
+        if *budget == 0 {
             return Some(0);
         }
+        *budget -= 1;
         match e {
             Core::Fail(_) => None,
             Core::Lit(l) => Some(lit_num_kind(l)),
             Core::Var(v) => env.get(v.as_str()).copied().unwrap_or(Some(0)),
             Core::Prim(p, args) if p == "raise#" && args.len() == 1 => None,
             Core::Prim(p, args) if safe_identity(p) && args.len() == 1 => {
-                expr_kind_opt(&args[0], env, numeric, unboxed, depth + 1)
+                expr_kind_opt_bounded(&args[0], env, numeric, unboxed, join_memo, budget)
             }
             Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
-                expr_kind_opt(&args[1], env, numeric, unboxed, depth + 1)
+                expr_kind_opt_bounded(&args[1], env, numeric, unboxed, join_memo, budget)
             }
             Core::Prim(p, _) => Some(prim_numeric_result_kind(p).unwrap_or(0)),
             Core::App(..) => {
@@ -6797,11 +6842,13 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                 Some(0)
             }
             Core::Let(bs, body) => {
-                let is_j = is_join(bs, body);
-                if bs.len() == 1 && !mentions(&bs[0].1, &bs[0].0) && !is_j {
-                    let rk = expr_kind_opt(&bs[0].1, env, numeric, unboxed, depth + 1);
+                let is_j = bs.len() == 1
+                    && (matches!(bs[0].1, Core::Lam(..)) || matches!(body.as_ref(), Core::Case(..)))
+                    && is_join_memo(bs, body, join_memo);
+                if bs.len() == 1 && !matches!(bs[0].1, Core::Lam(..)) && !is_j && !mentions(&bs[0].1, &bs[0].0) {
+                    let rk = expr_kind_opt_bounded(&bs[0].1, env, numeric, unboxed, join_memo, budget);
                     let prev = env.insert(bs[0].0.as_str(), rk);
-                    let res = expr_kind_opt(body, env, numeric, unboxed, depth + 1);
+                    let res = expr_kind_opt_bounded(body, env, numeric, unboxed, join_memo, budget);
                     match prev {
                         Some(k) => { env.insert(bs[0].0.as_str(), k); }
                         None => { env.remove(bs[0].0.as_str()); }
@@ -6815,7 +6862,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                         jps.push((p.as_str(), env.insert(p.as_str(), Some(0))));
                         cur = inner;
                     }
-                    merge_opt(&mut acc, expr_kind_opt(cur, env, numeric, unboxed, depth + 1));
+                    merge_opt(&mut acc, expr_kind_opt_bounded(cur, env, numeric, unboxed, join_memo, budget));
                     for (p, prev) in jps.into_iter().rev() {
                         match prev {
                             Some(k) => { env.insert(p, k); }
@@ -6827,6 +6874,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                     }
                     let prev_j = env.insert(bs[0].0.as_str(), Some(0));
                     let (jarity, _) = lambdas(&bs[0].1);
+                    #[allow(clippy::too_many_arguments)]
                     fn walk_join_ek<'a>(
                         e: &'a Core,
                         jname: &str,
@@ -6834,15 +6882,17 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                         env: &mut HashMap<&'a str, Option<u8>>,
                         numeric: &NumericParams,
                         unboxed: &UnboxedCons,
-                        depth: u8,
+                        join_memo: &mut HashMap<usize, bool>,
+                        budget: &mut usize,
                         acc: &mut Option<u8>,
                     ) {
-                        if *acc == Some(0) || depth > 24 {
-                            if depth > 24 {
+                        if *acc == Some(0) || *budget == 0 {
+                            if *budget == 0 {
                                 *acc = Some(0);
                             }
                             return;
                         }
+                        *budget -= 1;
                         match e {
                             Core::Var(v) if v.as_str() == jname && jarity == 0 => {}
                             Core::App(..) => {
@@ -6850,16 +6900,16 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                                 if matches!(f, Core::Var(v) if v.as_str() == jname) && args.len() == jarity {
                                     return;
                                 }
-                                merge_opt(acc, expr_kind_opt(e, env, numeric, unboxed, depth + 1));
+                                merge_opt(acc, expr_kind_opt_bounded(e, env, numeric, unboxed, join_memo, budget));
                             }
                             Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
-                                walk_join_ek(&args[1], jname, jarity, env, numeric, unboxed, depth + 1, acc);
+                                walk_join_ek(&args[1], jname, jarity, env, numeric, unboxed, join_memo, budget, acc);
                             }
                             Core::Prim(p, args) if safe_identity(p) && args.len() == 1 => {
-                                walk_join_ek(&args[0], jname, jarity, env, numeric, unboxed, depth + 1, acc);
+                                walk_join_ek(&args[0], jname, jarity, env, numeric, unboxed, join_memo, budget, acc);
                             }
                             Core::Case(s, b, alts) => {
-                                let sk = expr_kind_opt(s, env, numeric, unboxed, depth + 1);
+                                let sk = expr_kind_opt_bounded(s, env, numeric, unboxed, join_memo, budget);
                                 let prev_b = env.insert(b.as_str(), sk);
                                 let br_kind = match s.as_ref() {
                                     Core::Prim(p, args) => pair_prim_val_kind(p, args.len()),
@@ -6883,7 +6933,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                                                 };
                                                 vs.push((v.as_str(), env.insert(v.as_str(), Some(vk))));
                                             }
-                                            walk_join_ek(rhs, jname, jarity, env, numeric, unboxed, depth + 1, acc);
+                                            walk_join_ek(rhs, jname, jarity, env, numeric, unboxed, join_memo, budget, acc);
                                             for (v, prev) in vs.into_iter().rev() {
                                                 match prev {
                                                     Some(k) => { env.insert(v, k); }
@@ -6892,7 +6942,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                                             }
                                         }
                                         Alt::Lit(_, rhs) | Alt::Default(rhs) => {
-                                            walk_join_ek(rhs, jname, jarity, env, numeric, unboxed, depth + 1, acc);
+                                            walk_join_ek(rhs, jname, jarity, env, numeric, unboxed, join_memo, budget, acc);
                                         }
                                     }
                                 }
@@ -6901,10 +6951,10 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                                     None => { env.remove(b.as_str()); }
                                 }
                             }
-                            _ => merge_opt(acc, expr_kind_opt(e, env, numeric, unboxed, depth + 1)),
+                            _ => merge_opt(acc, expr_kind_opt_bounded(e, env, numeric, unboxed, join_memo, budget)),
                         }
                     }
-                    walk_join_ek(body, bs[0].0.as_str(), jarity, env, numeric, unboxed, depth + 1, &mut acc);
+                    walk_join_ek(body, bs[0].0.as_str(), jarity, env, numeric, unboxed, join_memo, budget, &mut acc);
                     match prev_j {
                         Some(k) => { env.insert(bs[0].0.as_str(), k); }
                         None => { env.remove(bs[0].0.as_str()); }
@@ -6915,7 +6965,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                     for (n, _) in bs {
                         saved.push((n.as_str(), env.insert(n.as_str(), Some(0))));
                     }
-                    let res = expr_kind_opt(body, env, numeric, unboxed, depth + 1);
+                    let res = expr_kind_opt_bounded(body, env, numeric, unboxed, join_memo, budget);
                     for (n, prev) in saved.into_iter().rev() {
                         match prev {
                             Some(k) => { env.insert(n, k); }
@@ -6926,7 +6976,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                 }
             }
             Core::Case(s, b, alts) => {
-                let sk = expr_kind_opt(s, env, numeric, unboxed, depth + 1);
+                let sk = expr_kind_opt_bounded(s, env, numeric, unboxed, join_memo, budget);
                 let mut op_updated: Vec<(&str, Option<u8>)> = Vec::new();
                 if let Core::Prim(p, args) = s.as_ref() {
                     for (i, a) in args.iter().enumerate() {
@@ -6967,7 +7017,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                                 };
                                 vs.push((v.as_str(), env.insert(v.as_str(), Some(vk))));
                             }
-                            merge_opt(&mut acc, expr_kind_opt(rhs, env, numeric, unboxed, depth + 1));
+                            merge_opt(&mut acc, expr_kind_opt_bounded(rhs, env, numeric, unboxed, join_memo, budget));
                             for (v, prev) in vs.into_iter().rev() {
                                 match prev {
                                     Some(k) => { env.insert(v, k); }
@@ -6994,7 +7044,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                                     }
                                 }
                             }
-                            merge_opt(&mut acc, expr_kind_opt(rhs, env, numeric, unboxed, depth + 1));
+                            merge_opt(&mut acc, expr_kind_opt_bounded(rhs, env, numeric, unboxed, join_memo, budget));
                             if let Some((sv, old)) = lit_ref {
                                 env.insert(sv, old);
                             }
@@ -7003,7 +7053,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                             }
                         }
                         Alt::Default(rhs) => {
-                            merge_opt(&mut acc, expr_kind_opt(rhs, env, numeric, unboxed, depth + 1));
+                            merge_opt(&mut acc, expr_kind_opt_bounded(rhs, env, numeric, unboxed, join_memo, budget));
                         }
                     }
                 }
@@ -7020,6 +7070,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn infer_ret_kind<'a>(
         e: &'a Core,
         self_name: &str,
@@ -7027,6 +7078,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
         env: &mut HashMap<&'a str, Option<u8>>,
         numeric: &NumericParams,
         unboxed: &UnboxedCons,
+        join_memo: &mut HashMap<usize, bool>,
         acc: &mut Option<u8>,
     ) {
         if *acc == Some(0) {
@@ -7036,10 +7088,10 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
             Core::Fail(_) => {}
             Core::Prim(p, args) if p == "raise#" && args.len() == 1 => {}
             Core::Prim(p, args) if safe_identity(p) && args.len() == 1 => {
-                infer_ret_kind(&args[0], self_name, self_arity, env, numeric, unboxed, acc);
+                infer_ret_kind(&args[0], self_name, self_arity, env, numeric, unboxed, join_memo, acc);
             }
             Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
-                infer_ret_kind(&args[1], self_name, self_arity, env, numeric, unboxed, acc);
+                infer_ret_kind(&args[1], self_name, self_arity, env, numeric, unboxed, join_memo, acc);
             }
             Core::App(..) => {
                 let (f, args) = spine(e);
@@ -7053,11 +7105,11 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                         }
                     }
                 }
-                merge_opt(acc, expr_kind_opt(e, env, numeric, unboxed, 0));
+                merge_opt(acc, expr_kind_opt(e, env, numeric, unboxed, join_memo));
             }
             Core::Let(bs, body) => {
                 let mut saved = Vec::with_capacity(bs.len());
-                let is_j = is_join(bs, body);
+                let is_j = bs.len() == 1 && is_join_memo(bs, body, join_memo);
                 if is_j {
                     let mut cur = &bs[0].1;
                     let mut jps = Vec::new();
@@ -7065,7 +7117,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                         jps.push((p.as_str(), env.insert(p.as_str(), Some(0))));
                         cur = inner;
                     }
-                    infer_ret_kind(cur, self_name, self_arity, env, numeric, unboxed, acc);
+                    infer_ret_kind(cur, self_name, self_arity, env, numeric, unboxed, join_memo, acc);
                     for (p, prev) in jps.into_iter().rev() {
                         match prev {
                             Some(k) => { env.insert(p, k); }
@@ -7074,17 +7126,18 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                     }
                 }
                 for (n, r) in bs {
-                    let k = if bs.len() == 1 && !mentions(r, n) && !is_j {
-                        expr_kind_opt(r, env, numeric, unboxed, 0)
+                    let k = if bs.len() == 1 && !matches!(r, Core::Lam(..)) && !is_j && !mentions(r, n) {
+                        expr_kind_opt(r, env, numeric, unboxed, join_memo)
                     } else {
                         Some(0)
                     };
                     saved.push((n.as_str(), env.insert(n.as_str(), k)));
                 }
                 if !is_j {
-                    infer_ret_kind(body, self_name, self_arity, env, numeric, unboxed, acc);
+                    infer_ret_kind(body, self_name, self_arity, env, numeric, unboxed, join_memo, acc);
                 } else {
                     // Join calls inside `body` jump to `bs[0]` already checked above; only non-join exits matter.
+                    #[allow(clippy::too_many_arguments)]
                     fn walk_join_body<'a>(
                         e: &'a Core,
                         jname: &str,
@@ -7094,6 +7147,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                         env: &mut HashMap<&'a str, Option<u8>>,
                         numeric: &NumericParams,
                         unboxed: &UnboxedCons,
+                        join_memo: &mut HashMap<usize, bool>,
                         acc: &mut Option<u8>,
                     ) {
                         if *acc == Some(0) {
@@ -7106,10 +7160,10 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                                 if matches!(f, Core::Var(v) if v.as_str() == jname) && args.len() == jarity {
                                     return;
                                 }
-                                infer_ret_kind(e, self_name, self_arity, env, numeric, unboxed, acc);
+                                infer_ret_kind(e, self_name, self_arity, env, numeric, unboxed, join_memo, acc);
                             }
                             Core::Case(s, b, alts) => {
-                                let sk = expr_kind_opt(s, env, numeric, unboxed, 0);
+                                let sk = expr_kind_opt(s, env, numeric, unboxed, join_memo);
                                 let mut op_updated: Vec<(&str, Option<u8>)> = Vec::new();
                                 if let Core::Prim(p, args) = s.as_ref() {
                                     for (i, a) in args.iter().enumerate() {
@@ -7146,7 +7200,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                                                 };
                                                 vs.push((v.as_str(), env.insert(v.as_str(), Some(vk))));
                                             }
-                                            walk_join_body(rhs, jname, jarity, self_name, self_arity, env, numeric, unboxed, acc);
+                                            walk_join_body(rhs, jname, jarity, self_name, self_arity, env, numeric, unboxed, join_memo, acc);
                                             for (v, prev) in vs.into_iter().rev() {
                                                 match prev {
                                                     Some(k) => { env.insert(v, k); }
@@ -7155,7 +7209,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                                             }
                                         }
                                         Alt::Lit(_, rhs) | Alt::Default(rhs) => {
-                                            walk_join_body(rhs, jname, jarity, self_name, self_arity, env, numeric, unboxed, acc);
+                                            walk_join_body(rhs, jname, jarity, self_name, self_arity, env, numeric, unboxed, join_memo, acc);
                                         }
                                     }
                                 }
@@ -7168,16 +7222,16 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                                 }
                             }
                             Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
-                                walk_join_body(&args[1], jname, jarity, self_name, self_arity, env, numeric, unboxed, acc);
+                                walk_join_body(&args[1], jname, jarity, self_name, self_arity, env, numeric, unboxed, join_memo, acc);
                             }
                             Core::Prim(p, args) if safe_identity(p) && args.len() == 1 => {
-                                walk_join_body(&args[0], jname, jarity, self_name, self_arity, env, numeric, unboxed, acc);
+                                walk_join_body(&args[0], jname, jarity, self_name, self_arity, env, numeric, unboxed, join_memo, acc);
                             }
-                            _ => infer_ret_kind(e, self_name, self_arity, env, numeric, unboxed, acc),
+                            _ => infer_ret_kind(e, self_name, self_arity, env, numeric, unboxed, join_memo, acc),
                         }
                     }
                     let (jarity, _) = lambdas(&bs[0].1);
-                    walk_join_body(body, bs[0].0.as_str(), jarity, self_name, self_arity, env, numeric, unboxed, acc);
+                    walk_join_body(body, bs[0].0.as_str(), jarity, self_name, self_arity, env, numeric, unboxed, join_memo, acc);
                 }
                 for (n, prev) in saved.into_iter().rev() {
                     match prev {
@@ -7187,7 +7241,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                 }
             }
             Core::Case(s, b, alts) => {
-                let sk = expr_kind_opt(s, env, numeric, unboxed, 0);
+                let sk = expr_kind_opt(s, env, numeric, unboxed, join_memo);
                 let mut op_updated: Vec<(&str, Option<u8>)> = Vec::new();
                 if let Core::Prim(p, args) = s.as_ref() {
                     for (i, a) in args.iter().enumerate() {
@@ -7224,7 +7278,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                                 };
                                 vs.push((v.as_str(), env.insert(v.as_str(), Some(vk))));
                             }
-                            infer_ret_kind(rhs, self_name, self_arity, env, numeric, unboxed, acc);
+                            infer_ret_kind(rhs, self_name, self_arity, env, numeric, unboxed, join_memo, acc);
                             for (v, prev) in vs.into_iter().rev() {
                                 match prev {
                                     Some(k) => { env.insert(v, k); }
@@ -7233,7 +7287,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                             }
                         }
                         Alt::Lit(_, rhs) | Alt::Default(rhs) => {
-                            infer_ret_kind(rhs, self_name, self_arity, env, numeric, unboxed, acc);
+                            infer_ret_kind(rhs, self_name, self_arity, env, numeric, unboxed, join_memo, acc);
                         }
                     }
                 }
@@ -7245,7 +7299,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                     env.insert(v, old);
                 }
             }
-            _ => merge_opt(acc, expr_kind_opt(e, env, numeric, unboxed, 0)),
+            _ => merge_opt(acc, expr_kind_opt(e, env, numeric, unboxed, join_memo)),
         }
     }
 
@@ -7257,6 +7311,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
         env: &mut HashMap<&'a str, Option<u8>>,
         numeric: &NumericParams,
         unboxed: &UnboxedCons,
+        join_memo: &mut HashMap<usize, bool>,
         cand_idx: &HashMap<&str, (usize, usize)>,
         cands: &mut HashMap<usize, Vec<Option<u8>>>,
         called_cids: &mut crate::fx::FxHashSet<usize>,
@@ -7277,7 +7332,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                                     {
                                         arg_kinds.push(None);
                                     } else {
-                                        arg_kinds.push(expr_kind_opt(a, env, numeric, unboxed, 0));
+                                        arg_kinds.push(expr_kind_opt(a, env, numeric, unboxed, join_memo));
                                     }
                                 }
                                 let kinds = cands.entry(cid).or_insert_with(|| vec![None; ar]);
@@ -7290,14 +7345,14 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                         }
                     }
                 }
-                scan_call_kinds(f, caller, caller_params, env, numeric, unboxed, cand_idx, cands, called_cids);
+                scan_call_kinds(f, caller, caller_params, env, numeric, unboxed, join_memo, cand_idx, cands, called_cids);
                 for a in args {
-                    scan_call_kinds(a, caller, caller_params, env, numeric, unboxed, cand_idx, cands, called_cids);
+                    scan_call_kinds(a, caller, caller_params, env, numeric, unboxed, join_memo, cand_idx, cands, called_cids);
                 }
             }
             Core::Lam(x, b) => {
                 let prev = env.insert(x.as_str(), Some(0));
-                scan_call_kinds(b, caller, caller_params, env, numeric, unboxed, cand_idx, cands, called_cids);
+                scan_call_kinds(b, caller, caller_params, env, numeric, unboxed, join_memo, cand_idx, cands, called_cids);
                 match prev {
                     Some(k) => { env.insert(x.as_str(), k); }
                     None => { env.remove(x.as_str()); }
@@ -7309,13 +7364,13 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                     saved.push((n.as_str(), env.insert(n.as_str(), Some(0))));
                 }
                 for (n, r) in bs {
-                    scan_call_kinds(r, caller, caller_params, env, numeric, unboxed, cand_idx, cands, called_cids);
-                    if bs.len() == 1 && !mentions(r, n) {
-                        let k = expr_kind_opt(r, env, numeric, unboxed, 0);
+                    scan_call_kinds(r, caller, caller_params, env, numeric, unboxed, join_memo, cand_idx, cands, called_cids);
+                    if bs.len() == 1 && !matches!(r, Core::Lam(..)) && !mentions(r, n) {
+                        let k = expr_kind_opt(r, env, numeric, unboxed, join_memo);
                         env.insert(n.as_str(), k);
                     }
                 }
-                scan_call_kinds(body, caller, caller_params, env, numeric, unboxed, cand_idx, cands, called_cids);
+                scan_call_kinds(body, caller, caller_params, env, numeric, unboxed, join_memo, cand_idx, cands, called_cids);
                 for (n, prev) in saved.into_iter().rev() {
                     match prev {
                         Some(k) => { env.insert(n, k); }
@@ -7324,8 +7379,8 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                 }
             }
             Core::Case(s, b, alts) => {
-                scan_call_kinds(s, caller, caller_params, env, numeric, unboxed, cand_idx, cands, called_cids);
-                let sk = expr_kind_opt(s, env, numeric, unboxed, 0);
+                scan_call_kinds(s, caller, caller_params, env, numeric, unboxed, join_memo, cand_idx, cands, called_cids);
+                let sk = expr_kind_opt(s, env, numeric, unboxed, join_memo);
                 let mut op_updated: Vec<(&str, Option<u8>)> = Vec::new();
                 if let Core::Prim(p, args) = s.as_ref() {
                     for (i, a) in args.iter().enumerate() {
@@ -7362,7 +7417,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                                 };
                                 vs.push((v.as_str(), env.insert(v.as_str(), Some(vk))));
                             }
-                            scan_call_kinds(rhs, caller, caller_params, env, numeric, unboxed, cand_idx, cands, called_cids);
+                            scan_call_kinds(rhs, caller, caller_params, env, numeric, unboxed, join_memo, cand_idx, cands, called_cids);
                             for (v, prev) in vs.into_iter().rev() {
                                 match prev {
                                     Some(k) => { env.insert(v, k); }
@@ -7389,7 +7444,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                                     }
                                 }
                             }
-                            scan_call_kinds(rhs, caller, caller_params, env, numeric, unboxed, cand_idx, cands, called_cids);
+                            scan_call_kinds(rhs, caller, caller_params, env, numeric, unboxed, join_memo, cand_idx, cands, called_cids);
                             if let Some((sv, old)) = lit_ref {
                                 env.insert(sv, old);
                             }
@@ -7398,7 +7453,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                             }
                         }
                         Alt::Default(rhs) => {
-                            scan_call_kinds(rhs, caller, caller_params, env, numeric, unboxed, cand_idx, cands, called_cids);
+                            scan_call_kinds(rhs, caller, caller_params, env, numeric, unboxed, join_memo, cand_idx, cands, called_cids);
                         }
                     }
                 }
@@ -7412,47 +7467,98 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
             }
             Core::Con(_, args) | Core::Prim(_, args) => {
                 for a in args {
-                    scan_call_kinds(a, caller, caller_params, env, numeric, unboxed, cand_idx, cands, called_cids);
+                    scan_call_kinds(a, caller, caller_params, env, numeric, unboxed, join_memo, cand_idx, cands, called_cids);
                 }
             }
         }
     }
 
+    let mut ret_worklist: Vec<usize> = (0..binds.len())
+        .filter(|&i| {
+            let arity = bodies[i].0.len();
+            arity > 0 && !numeric.results.get(&binds[i].name).is_some_and(|&(n, _)| n == arity)
+        })
+        .collect();
+    let mut in_ret_worklist = vec![false; binds.len()];
+
     for _outer in 0..8 {
         let mut grew = false;
-        // 1. Infer missing/eta-expanded numeric results from tail exits (iterated to convergence).
+        // 1. Infer missing/eta-expanded numeric results from tail exits via a caller worklist.
         for _ret_round in 0..16 {
-            let res_parts = crate::pool::par_map_chunks(binds, 64, 256, |_, chunk| {
+            if ret_worklist.is_empty() {
+                break;
+            }
+            let batch = std::mem::take(&mut ret_worklist);
+            for &i in &batch {
+                in_ret_worklist[i] = false;
+            }
+            let res_parts: Vec<Vec<(usize, (usize, u8))>> = if batch.len() >= 128 {
+                crate::pool::par_map_chunks(&batch, 64, 256, |_, chunk| {
+                    let mut local = Vec::new();
+                    let mut env: HashMap<&str, Option<u8>> = HashMap::default();
+                    let mut join_memo: HashMap<usize, bool> = HashMap::default();
+                    for &idx in chunk {
+                        let b = &binds[idx];
+                        let (params, body) = &bodies[idx];
+                        let arity = params.len();
+                        if arity == 0 || numeric.results.get(&b.name).is_some_and(|&(n, _)| n == arity) {
+                            continue;
+                        }
+                        env.clear();
+                        join_memo.clear();
+                        let pks = numeric.params.get(&b.name);
+                        for (i, &p) in params.iter().enumerate() {
+                            env.insert(p, Some(pks.and_then(|ks| ks.get(i).copied()).unwrap_or(0)));
+                        }
+                        let mut acc = None;
+                        infer_ret_kind(body, b.name.as_str(), arity, &mut env, numeric, unboxed, &mut join_memo, &mut acc);
+                        if let Some(k) = acc.filter(|&k| k != 0) {
+                            local.push((idx, (arity, k)));
+                        }
+                    }
+                    local
+                })
+            } else {
                 let mut local = Vec::new();
                 let mut env: HashMap<&str, Option<u8>> = HashMap::default();
-                for b in chunk {
-                    let (params, body) = &bodies[b.name.as_str()];
+                let mut join_memo: HashMap<usize, bool> = HashMap::default();
+                for &idx in &batch {
+                    let b = &binds[idx];
+                    let (params, body) = &bodies[idx];
                     let arity = params.len();
-                    if arity == 0 {
-                        continue;
-                    }
-                    if numeric.results.get(&b.name).is_some_and(|&(n, _)| n == arity) {
+                    if arity == 0 || numeric.results.get(&b.name).is_some_and(|&(n, _)| n == arity) {
                         continue;
                     }
                     env.clear();
+                    join_memo.clear();
                     let pks = numeric.params.get(&b.name);
                     for (i, &p) in params.iter().enumerate() {
                         env.insert(p, Some(pks.and_then(|ks| ks.get(i).copied()).unwrap_or(0)));
                     }
                     let mut acc = None;
-                    infer_ret_kind(body, b.name.as_str(), arity, &mut env, numeric, unboxed, &mut acc);
+                    infer_ret_kind(body, b.name.as_str(), arity, &mut env, numeric, unboxed, &mut join_memo, &mut acc);
                     if let Some(k) = acc.filter(|&k| k != 0) {
-                        local.push((b.name.clone(), (arity, k)));
+                        local.push((idx, (arity, k)));
                     }
                 }
-                local
-            });
+                vec![local]
+            };
             let mut ret_grew = false;
             for part in res_parts {
-                for (name, res) in part {
-                    numeric.results.insert(name, res);
+                for (idx, res) in part {
+                    numeric.results.insert(binds[idx].name.clone(), res);
                     ret_grew = true;
                     grew = true;
+                    for &caller_idx in &callers_of[idx] {
+                        let carity = bodies[caller_idx].0.len();
+                        if carity > 0
+                            && !in_ret_worklist[caller_idx]
+                            && !numeric.results.get(&binds[caller_idx].name).is_some_and(|&(n, _)| n == carity)
+                        {
+                            in_ret_worklist[caller_idx] = true;
+                            ret_worklist.push(caller_idx);
+                        }
+                    }
                 }
             }
             if !ret_grew {
@@ -7463,13 +7569,12 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
         // 2. Optimistic reachable greatest-fixed-point inference of numeric params for
         // non-escaping functions with unknown (`0`) entries. Handles arbitrary call-chain depth
         // and mutually recursive non-escaping helper clusters (e.g. lexer/parser state machines).
-        let mut cand_names: Vec<(&str, usize)> = Vec::new();
+        let mut cand_names: Vec<(&str, usize, usize)> = Vec::new();
         let mut cand_idx: HashMap<&str, (usize, usize)> = HashMap::default();
-        let mut seed_binds: Vec<&TopBind> = Vec::new();
-        let mut cand_binds: Vec<&TopBind> = Vec::new();
-        for b in binds {
+        let mut is_cand_by_idx = vec![false; binds.len()];
+        for (idx, b) in binds.iter().enumerate() {
             let f = b.name.as_str();
-            let arity = arities[f];
+            let arity = bodies[idx].0.len();
             let is_cand = arity > 0
                 && !escaped.contains(f)
                 && has_non_self_caller.contains(f)
@@ -7483,18 +7588,21 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                 };
             if is_cand {
                 let cid = cand_names.len();
-                cand_names.push((f, arity));
+                cand_names.push((f, arity, idx));
                 cand_idx.insert(f, (cid, arity));
-                cand_binds.push(b);
-            } else {
-                seed_binds.push(b);
+                is_cand_by_idx[idx] = true;
             }
         }
         if !cand_names.is_empty() {
+            // Only scan seed bindings that actually call at least one candidate function.
+            let seed_indices: Vec<usize> = (0..binds.len())
+                .filter(|&i| !is_cand_by_idx[i] && callees_of[i].iter().any(|&c| is_cand_by_idx[c]))
+                .collect();
+
             // Locked prior kinds (`!= 0`) stay fixed; unknown (`0`) slots start at `None` (TOP).
             let locked: Vec<Vec<u8>> = cand_names
                 .iter()
-                .map(|&(f, ar)| {
+                .map(|&(f, ar, _)| {
                     let existing = numeric.params.get(f);
                     (0..ar)
                         .map(|i| existing.and_then(|ks| ks.get(i).copied()).unwrap_or(0))
@@ -7547,14 +7655,47 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                 }
             };
 
-            // Round 0: scan all seed (escaping / CAF / already-known) bindings in parallel.
-            let seed_updates = crate::pool::par_map_chunks(&seed_binds, 64, 256, |_, chunk| {
+            // Round 0: scan all seed bindings that reference at least one candidate.
+            let seed_updates = if seed_indices.len() >= 128 {
+                crate::pool::par_map_chunks(&seed_indices, 64, 256, |_, chunk| {
+                    let mut local_cands: HashMap<usize, Vec<Option<u8>>> = HashMap::default();
+                    let mut called: crate::fx::FxHashSet<usize> = crate::fx::FxHashSet::default();
+                    let mut env: HashMap<&str, Option<u8>> = HashMap::default();
+                    let mut join_memo: HashMap<usize, bool> = HashMap::default();
+                    for &idx in chunk {
+                        let b = &binds[idx];
+                        let (params, body) = &bodies[idx];
+                        env.clear();
+                        join_memo.clear();
+                        let pks = numeric.params.get(&b.name);
+                        for (i, &p) in params.iter().enumerate() {
+                            env.insert(p, Some(pks.and_then(|ks| ks.get(i).copied()).unwrap_or(0)));
+                        }
+                        scan_call_kinds(
+                            body,
+                            b.name.as_str(),
+                            params,
+                            &mut env,
+                            numeric,
+                            unboxed,
+                            &mut join_memo,
+                            &cand_idx,
+                            &mut local_cands,
+                            &mut called,
+                        );
+                    }
+                    (local_cands, called)
+                })
+            } else {
                 let mut local_cands: HashMap<usize, Vec<Option<u8>>> = HashMap::default();
                 let mut called: crate::fx::FxHashSet<usize> = crate::fx::FxHashSet::default();
                 let mut env: HashMap<&str, Option<u8>> = HashMap::default();
-                for b in chunk {
-                    let (params, body) = &bodies[b.name.as_str()];
+                let mut join_memo: HashMap<usize, bool> = HashMap::default();
+                for &idx in &seed_indices {
+                    let b = &binds[idx];
+                    let (params, body) = &bodies[idx];
                     env.clear();
+                    join_memo.clear();
                     let pks = numeric.params.get(&b.name);
                     for (i, &p) in params.iter().enumerate() {
                         env.insert(p, Some(pks.and_then(|ks| ks.get(i).copied()).unwrap_or(0)));
@@ -7566,13 +7707,14 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                         &mut env,
                         numeric,
                         unboxed,
+                        &mut join_memo,
                         &cand_idx,
                         &mut local_cands,
                         &mut called,
                     );
                 }
-                (local_cands, called)
-            });
+                vec![(local_cands, called)]
+            };
             apply_updates(
                 seed_updates,
                 &locked,
@@ -7594,14 +7736,48 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                 for &cid in &batch {
                     in_dirty[cid] = false;
                 }
-                let batch_updates = crate::pool::par_map_chunks(&batch, 32, 128, |_, chunk| {
+                let batch_updates = if batch.len() >= 64 {
+                    crate::pool::par_map_chunks(&batch, 32, 128, |_, chunk| {
+                        let mut local_cands: HashMap<usize, Vec<Option<u8>>> = HashMap::default();
+                        let mut called: crate::fx::FxHashSet<usize> = crate::fx::FxHashSet::default();
+                        let mut env: HashMap<&str, Option<u8>> = HashMap::default();
+                        let mut join_memo: HashMap<usize, bool> = HashMap::default();
+                        for &cid in chunk {
+                            let idx = cand_names[cid].2;
+                            let b = &binds[idx];
+                            let (params, body) = &bodies[idx];
+                            env.clear();
+                            join_memo.clear();
+                            let st = &param_state[cid];
+                            for (i, &p) in params.iter().enumerate() {
+                                env.insert(p, st[i]);
+                            }
+                            scan_call_kinds(
+                                body,
+                                b.name.as_str(),
+                                params,
+                                &mut env,
+                                numeric,
+                                unboxed,
+                                &mut join_memo,
+                                &cand_idx,
+                                &mut local_cands,
+                                &mut called,
+                            );
+                        }
+                        (local_cands, called)
+                    })
+                } else {
                     let mut local_cands: HashMap<usize, Vec<Option<u8>>> = HashMap::default();
                     let mut called: crate::fx::FxHashSet<usize> = crate::fx::FxHashSet::default();
                     let mut env: HashMap<&str, Option<u8>> = HashMap::default();
-                    for &cid in chunk {
-                        let b = cand_binds[cid];
-                        let (params, body) = &bodies[b.name.as_str()];
+                    let mut join_memo: HashMap<usize, bool> = HashMap::default();
+                    for &cid in &batch {
+                        let idx = cand_names[cid].2;
+                        let b = &binds[idx];
+                        let (params, body) = &bodies[idx];
                         env.clear();
+                        join_memo.clear();
                         let st = &param_state[cid];
                         for (i, &p) in params.iter().enumerate() {
                             env.insert(p, st[i]);
@@ -7613,13 +7789,14 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                             &mut env,
                             numeric,
                             unboxed,
+                            &mut join_memo,
                             &cand_idx,
                             &mut local_cands,
                             &mut called,
                         );
                     }
-                    (local_cands, called)
-                });
+                    vec![(local_cands, called)]
+                };
                 apply_updates(
                     batch_updates,
                     &locked,
@@ -7635,7 +7812,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
             }
 
             if converged {
-                for (cid, &(f, ar)) in cand_names.iter().enumerate() {
+                for (cid, &(f, ar, idx)) in cand_names.iter().enumerate() {
                     if !reached[cid] {
                         continue;
                     }
@@ -7654,6 +7831,12 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                     if any_new {
                         numeric.params.insert(f.to_string(), merged);
                         grew = true;
+                        if !in_ret_worklist[idx]
+                            && !numeric.results.get(f).is_some_and(|&(n, _)| n == ar)
+                        {
+                            in_ret_worklist[idx] = true;
+                            ret_worklist.push(idx);
+                        }
                     }
                 }
             }
