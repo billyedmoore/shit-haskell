@@ -497,8 +497,8 @@ pub fn simplify_whole_program_with_packages(
                 if pragmas {
                     pkg_rules.inlines = extract_inlines(&pkg_work);
                 }
-                pass_full(&mut pkg_work, 2, &pkg_rules, &pkg_strict_cons, false);
-                pass_full(&mut pkg_work, 1, &pkg_rules, &pkg_strict_cons, false);
+                pass_full(&mut pkg_work, 2, &pkg_rules, &pkg_strict_cons, true);
+                pass_full(&mut pkg_work, 1, &pkg_rules, &pkg_strict_cons, true);
                 float_closed_dicts(&mut pkg_work, 1, &mut pkg_budget);
                 tie_dict_builder_knots(&mut pkg_work);
                 expand_closed_dict_apps(&mut pkg_work, 0);

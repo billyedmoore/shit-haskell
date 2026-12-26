@@ -14144,8 +14144,48 @@ impl<'g> Gen<'g> {
                 let (l, params) = self.joins[id].clone();
                 // The parameters are fresh slots that no argument refers to.
                 for (a, s) in args.iter().zip(&params) {
-                    self.load(a, p, "%rcx");
-                    let _ = writeln!(self.out, "    movq %rcx, {}(%rbp)", p.slot_off(*s));
+                    if *s & RAW != 0 {
+                        if is_fp_slot(*s) {
+                            self.load_raw_xmm(a, p, "%xmm0");
+                            let _ = writeln!(self.out, "    movsd %xmm0, {}", p.slot(*s));
+                        } else {
+                            match a {
+                                Atom::Slot(k) if *k & RAW != 0 => {
+                                    if let Some(r) = self.cached(*k) {
+                                        if is_xmm_reg(r) {
+                                            let _ = writeln!(self.out, "    movq {r}, {}", p.slot(*s));
+                                        } else {
+                                            let _ = writeln!(self.out, "    movq {r}, {}", p.slot(*s));
+                                        }
+                                    } else {
+                                        let _ = writeln!(self.out, "    movq {}, %rcx", p.slot(*k));
+                                        let _ = writeln!(self.out, "    movq %rcx, {}", p.slot(*s));
+                                    }
+                                }
+                                Atom::Lit(SLit::Int(v)) => {
+                                    self.mov_src(Src::Imm(*v), "%rcx");
+                                    let _ = writeln!(self.out, "    movq %rcx, {}", p.slot(*s));
+                                }
+                                Atom::Lit(SLit::Char(c)) => {
+                                    self.mov_src(
+                                        Src::Imm(crate::syntax::lexer::char_code(*c) as i64),
+                                        "%rcx",
+                                    );
+                                    let _ = writeln!(self.out, "    movq %rcx, {}", p.slot(*s));
+                                }
+                                Atom::Lit(SLit::Double(d)) => {
+                                    self.mov_src(Src::Imm(d.to_bits() as i64), "%rcx");
+                                    let _ = writeln!(self.out, "    movq %rcx, {}", p.slot(*s));
+                                }
+                                other => {
+                                    panic!("internal: raw jump arg {other:?} for raw join param {s:#x}");
+                                }
+                            }
+                        }
+                    } else {
+                        self.load(a, p, "%rcx");
+                        let _ = writeln!(self.out, "    movq %rcx, {}(%rbp)", p.slot_off(*s));
+                    }
                 }
                 let _ = writeln!(self.out, "    jmp {l}");
             }
