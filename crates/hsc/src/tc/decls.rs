@@ -3000,10 +3000,31 @@ impl Checker {
         self.infer_skol_kinds_from_sig(&head_refs, &ctx, &skolems);
         let dparams: Vec<String> = ctx.iter().map(|_| self.fresh_name("di")).collect();
         let givens_len = self.givens.len();
+        // Kind variables mentioned in kind annotations on instance binders, context, or head
+        // (e.g. `instance (TraversableFC (t :: (l -> Type) -> (k -> Type))) => ...`) also scope
+        // over InstanceSigs and method bodies under ScopedTypeVariables.
+        let mut inst_kind_vars: Vec<String> = Vec::new();
+        for b in &id.binders {
+            if let Some(k) = &b.kind {
+                super::bind::kind_vars_of(k, true, &mut inst_kind_vars);
+            }
+        }
+        for c in &id.context {
+            super::bind::kind_vars_of(c, false, &mut inst_kind_vars);
+        }
+        super::bind::kind_vars_of(&id.head, false, &mut inst_kind_vars);
+        inst_kind_vars.retain(|v| !tvs.contains(v));
+        let inst_kind_skolems: Vec<(String, Ty)> = inst_kind_vars
+            .iter()
+            .map(|n| (n.clone(), self.metas.fresh_skolem(n)))
+            .collect();
         // The instance head's variables scope over its methods.
         let scope_len = self.scoped.len();
         if self.scoped_type_variables {
             for (n, sk) in tvs.iter().zip(&skolems) {
+                self.scoped.push((n.clone(), sk.clone()));
+            }
+            for (n, sk) in &inst_kind_skolems {
                 self.scoped.push((n.clone(), sk.clone()));
             }
         }
@@ -3075,6 +3096,9 @@ impl Checker {
                             let sig_scope = tc.scoped.len();
                             if !tc.scoped_type_variables {
                                 for (n, sk) in tvs.iter().zip(&skolems) {
+                                    tc.scoped.push((n.clone(), sk.clone()));
+                                }
+                                for (n, sk) in &inst_kind_skolems {
                                     tc.scoped.push((n.clone(), sk.clone()));
                                 }
                             }
