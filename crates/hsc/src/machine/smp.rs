@@ -230,6 +230,7 @@ struct GcCoord {
 /// Shared runtime metadata (`stable`, `weaks`, `named`) protected by `meta_mu`.
 pub struct SharedMeta {
     pub stable: Vec<Word>,
+    pub stable_names: Vec<(Word, Word)>,
     pub weaks: Vec<crate::ccall::WeakState>,
     pub named: HashMap<String, Word>,
 }
@@ -804,6 +805,7 @@ pub fn init(cap0: &mut Machine, num_caps: usize) {
     // Move Cap 0's `stable`, `weaks`, `named` into shared metadata.
     let meta = SharedMeta {
         stable: std::mem::take(&mut cap0.stable),
+        stable_names: std::mem::take(&mut cap0.stable_names),
         weaks: std::mem::take(&mut cap0.weaks),
         named: cap0.named.take().unwrap_or_default(),
     };
@@ -1068,6 +1070,7 @@ pub fn fork_process(m: &mut Machine) -> i32 {
 
     // Move shared metadata (`stable`, `weaks`, `named`) back onto `m`.
     m.stable = std::mem::take(&mut meta.stable);
+    m.stable_names = std::mem::take(&mut meta.stable_names);
     m.weaks = std::mem::take(&mut meta.weaks);
     m.named = Some(std::mem::take(&mut meta.named));
 
@@ -1314,6 +1317,10 @@ fn smp_collect(rt: &SmpRuntime, leader_cap: usize, need: usize, force_major: boo
     // 2. Shared metadata (`stable`, `named`).
     for s in meta.stable.iter_mut() {
         locs.push(s as *mut Word);
+    }
+    for (obj, sn) in meta.stable_names.iter_mut() {
+        locs.push(obj as *mut Word);
+        locs.push(sn as *mut Word);
     }
     for v in meta.named.values_mut() {
         locs.push(v as *mut Word);
@@ -1595,6 +1602,28 @@ pub fn free_stable_ptr(idx: usize) {
     if let Some(s) = meta.stable.get_mut(idx) {
         *s = 0;
     }
+}
+
+pub fn lookup_stable_name(v: Word) -> Option<Word> {
+    let target = super::heap::untag(v);
+    let meta = rt().meta_mu.lock().unwrap_or_else(|e| e.into_inner());
+    meta.stable_names
+        .iter()
+        .find(|(obj, _)| super::heap::untag(*obj) == target)
+        .map(|(_, sn)| *sn)
+}
+
+pub fn insert_stable_name(v: Word, sn: Word) -> Word {
+    let target = super::heap::untag(v);
+    let mut meta = rt().meta_mu.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, existing)) = meta.stable_names.iter().find(|(obj, _)| super::heap::untag(*obj) == target) {
+        return *existing;
+    }
+    let id = (meta.stable_names.len() as i64) + 1;
+    // Write the canonical id into word 1 of our freshly allocated StableName# box.
+    unsafe { *((super::heap::untag(sn) + 8) as *mut Word) = id as Word };
+    meta.stable_names.push((v, sn));
+    sn
 }
 
 pub fn alloc_weak() -> u32 {

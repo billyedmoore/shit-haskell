@@ -383,10 +383,15 @@ fn discover(roots: &[PathBuf], filter: &Option<String>) -> Result<Vec<Test>, Str
     for root in roots {
         walk(root, &mut tests)?;
     }
+    tests.sort_by(|a, b| a.id.cmp(&b.id));
+    for pair in tests.windows(2) {
+        if pair[0].id == pair[1].id {
+            return Err(format!("duplicate test id `{}`", pair[0].id));
+        }
+    }
     if let Some(f) = filter {
         tests.retain(|t| t.id.contains(f.as_str()));
     }
-    tests.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(tests)
 }
 
@@ -403,6 +408,11 @@ fn walk(dir: &Path, tests: &mut Vec<Test>) -> Result<(), String> {
             walk(&p, tests)?;
         } else if p.extension().is_some_and(|e| e == "hs") {
             tests.push(load(&p)?);
+        } else if p.extension().and_then(OsStr::to_str).is_some_and(|e| matches!(e, "flags" | "stdin" | "diag")) {
+            let hs = p.with_extension("hs");
+            if !hs.is_file() {
+                return Err(format!("orphaned sidecar without matching .hs test: {}", p.display()));
+            }
         }
     }
     Ok(())
@@ -503,8 +513,11 @@ fn judge(t: &Test, o: &Outcome, h: &Outcome, diag: bool) -> Verdict {
     let (Some(or), Some(hr)) = (&o.ran, &h.ran) else {
         return Verdict::Fail("program was not run".into());
     };
-    if or.timed_out != hr.timed_out {
-        return Verdict::Fail(format!("timeout: oracle {} vs hsc {}", or.timed_out, hr.timed_out));
+    if or.timed_out {
+        return Verdict::Broken("corpus: oracle timed out running program".into());
+    }
+    if hr.timed_out {
+        return Verdict::Fail("program timed out under hsc".into());
     }
     if or.exit != hr.exit {
         return Verdict::Fail(format!("exit code: oracle {} vs hsc {}", or.exit, hr.exit));
@@ -567,7 +580,7 @@ fn oracle_outcome(opts: &Opts, t: &Test, version: &str) -> Result<Outcome, Strin
 fn cache_key(t: &Test, version: &str) -> String {
     let flags = t.flags.join(" ");
     let parts: [&[u8]; 7] = [
-        b"compile-status-v2",
+        b"compile-status-v3",
         version.as_bytes(),
         t.category.as_bytes(),
         t.file.as_bytes(),
@@ -580,7 +593,47 @@ fn cache_key(t: &Test, version: &str) -> String {
         h = fnv1a(h, p);
         h = fnv1a(h, &[0xff]);
     }
+    for flag in &t.flags {
+        if let Some(inc) = flag.strip_prefix("-i").filter(|s| !s.is_empty()) {
+            for sub in inc.split(':') {
+                let p = t.dir.join(sub);
+                if p.is_dir() {
+                    h = hash_tree(h, &p, &p);
+                }
+            }
+        } else if !flag.starts_with('-') {
+            let p = t.dir.join(flag);
+            if p.is_file() {
+                h = hash_file(h, flag.as_bytes(), &p);
+            }
+        }
+    }
     format!("{h:016x}")
+}
+
+fn hash_tree(mut h: u64, root: &Path, dir: &Path) -> u64 {
+    let Ok(rd) = fs::read_dir(dir) else { return h };
+    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    entries.sort();
+    for p in entries {
+        if p.is_dir() {
+            h = hash_tree(h, root, &p);
+        } else if p.is_file() {
+            let rel = p.strip_prefix(root).unwrap_or(&p);
+            h = hash_file(h, rel.to_string_lossy().as_bytes(), &p);
+        }
+    }
+    h
+}
+
+fn hash_file(mut h: u64, label: &[u8], path: &Path) -> u64 {
+    if let Ok(bytes) = fs::read(path) {
+        h = fnv1a(h, label);
+        h = fnv1a(h, &[0xfe]);
+        h = fnv1a(h, &bytes);
+        h = fnv1a(h, &[0xff]);
+    }
+    h
 }
 
 fn fnv1a(mut h: u64, bytes: &[u8]) -> u64 {
@@ -893,6 +946,77 @@ mod tests {
         for tool in ["ghc", "ghc-9.12.2", "ghc-pkg", "runghc", "hsc2hs", "ghcup"] {
             assert!(!dirs.iter().any(|d| d.join(tool).exists()), "{tool} leaked into sanitized PATH");
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn dummy_test(dir: PathBuf, category: &str, stem: &str, flags: Vec<String>) -> Test {
+        Test {
+            id: format!("{category}/{stem}"),
+            category: category.into(),
+            stem: stem.into(),
+            dir,
+            file: format!("{stem}.hs"),
+            src: b"main = pure ()\n".to_vec(),
+            flags,
+            stdin: Vec::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn judge_marks_both_timed_out_as_broken() {
+        let t = dummy_test(PathBuf::from("."), "run", "hang", vec![]);
+        let timed_out = Outcome {
+            compile_ok: true,
+            compile_err: vec![],
+            ran: Some(Ran { exit: -9, timed_out: true, stdout: vec![], stderr: vec![] }),
+        };
+        assert!(matches!(judge(&t, &timed_out, &timed_out, false), Verdict::Broken(_)));
+
+        let ok = Outcome {
+            compile_ok: true,
+            compile_err: vec![],
+            ran: Some(Ran { exit: 0, timed_out: false, stdout: vec![], stderr: vec![] }),
+        };
+        assert!(matches!(judge(&t, &ok, &timed_out, false), Verdict::Fail(_)));
+    }
+
+    #[test]
+    fn cache_key_tracks_include_dir_and_extra_sources() {
+        let root = std::env::temp_dir().join(format!("difftest-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mods = root.join("_mods/sub");
+        fs::create_dir_all(&mods).unwrap();
+        let helper = mods.join("Helper.hs");
+        fs::write(&helper, b"module Helper where\nx = 1\n").unwrap();
+
+        let t = dummy_test(root.clone(), "run", "use_helper", vec!["-i_mods/sub".into()]);
+        let k1 = cache_key(&t, "ghc-9.12.2");
+        fs::write(&helper, b"module Helper where\nx = 2\n").unwrap();
+        let k2 = cache_key(&t, "ghc-9.12.2");
+        assert_ne!(k1, k2, "editing an -i helper module must invalidate cache_key");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discover_rejects_orphaned_sidecar_and_duplicate_id() {
+        let root = std::env::temp_dir().join(format!("difftest-disc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let run_dir = root.join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(run_dir.join("orphan.flags"), b"-O2\n").unwrap();
+
+        let err = discover(&[root.clone()], &None).err().expect("should reject orphan sidecar");
+        assert!(err.contains("orphaned sidecar"), "unexpected error: {err}");
+
+        fs::write(run_dir.join("orphan.hs"), b"main = pure ()\n").unwrap();
+        assert_eq!(discover(&[root.clone()], &None).unwrap().len(), 1);
+
+        let dup_err = discover(&[root.clone(), root.clone()], &None)
+            .err()
+            .expect("should reject duplicate test id");
+        assert!(dup_err.contains("duplicate test id"), "unexpected error: {dup_err}");
+
         let _ = fs::remove_dir_all(&root);
     }
 }

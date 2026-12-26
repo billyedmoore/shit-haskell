@@ -100,6 +100,8 @@ pub struct Machine {
     pub con_ids: Option<std::collections::HashMap<&'static str, u32>>,
     /// Extra roots the runtime keeps (stable pointers and similar), by index.
     pub stable: Vec<Word>,
+    /// Stable name table: `(target_object, stable_name_int_box)` pairs, updated by GC.
+    pub stable_names: Vec<(Word, Word)>,
     /// The weak pointers' states, by the index in a weak object's header (see `prims_misc`).
     pub weaks: Vec<crate::ccall::WeakState>,
     /// Unified coroutine + thread scheduler (zero heap allocations for single-threaded programs).
@@ -297,6 +299,7 @@ impl Machine {
             prog,
             con_ids: None,
             stable: vec![0],
+            stable_names: Vec::new(),
             weaks: Vec::new(),
             tid: 1,
             conc: conc::Conc::new(),
@@ -368,6 +371,7 @@ impl Machine {
             prog: cap0.prog,
             con_ids: None,
             stable: Vec::new(),
+            stable_names: Vec::new(),
             weaks: Vec::new(),
             tid: 0,
             conc: conc::Conc::new(),
@@ -418,6 +422,7 @@ impl Machine {
         self.sp = 0;
         self.top = 0;
         self.stable.clear();
+        self.stable_names.clear();
     }
 
     /// Lazily resolves the executable's basename for runtime error messages.
@@ -820,6 +825,10 @@ impl Machine {
         locs.push(&mut self.exc as *mut Word);
         for s in self.stable.iter_mut() {
             locs.push(s as *mut Word);
+        }
+        for (obj, sn) in self.stable_names.iter_mut() {
+            locs.push(obj as *mut Word);
+            locs.push(sn as *mut Word);
         }
         for (t, v) in self.stm_log.iter_mut() {
             locs.push(t as *mut Word);

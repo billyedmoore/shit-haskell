@@ -503,16 +503,28 @@ sameTH (AppT a b) (AppT c d) = sameTH a c && sameTH b d
 sameTH (ConT a) (ConT b) = nameBase a == nameBase b
 sameTH a b = a == b
 
--- | hsc: a type's roles, from its reified declaration: representational for each parameter
--- (roles are not inferred here; 'coerce' is not role-checked).
+-- | hsc: the roles 'reifyRoles' answers from (module, occurrence, roles), set before a splice runs.
+{-# NOINLINE hscRoles #-}
+hscRoles :: IORef [(String, String, [Role])]
+hscRoles = unsafePerformIO (newIORef [])
+
+-- | hsc: a type's roles, from the compiler's role table when available, falling back to its
+-- reified declaration.
 hscReifyRoles :: Name -> IO [Role]
-hscReifyRoles n = do
-  info <- hscReify n
-  case info of
-    TyConI (DataD _ _ tvs _ _ _) -> pure (map (const RepresentationalR) tvs)
-    TyConI (NewtypeD _ _ tvs _ _ _) -> pure (map (const RepresentationalR) tvs)
-    TyConI (TySynD _ tvs _) -> pure (map (const RepresentationalR) tvs)
-    _ -> fail ("reifyRoles: " ++ show n ++ " is not a type constructor")
+hscReifyRoles n@(Name (OccName occ) flavour) = do
+  table <- readIORef hscRoles
+  let matches (m, o, _) = o == occ && case flavour of
+        NameG _ _ (ModName m') -> m == m'
+        _ -> True
+  case [rs | e@(_, _, rs) <- table, matches e] of
+    (rs : _) -> pure rs
+    [] -> do
+      info <- hscReify n
+      case info of
+        TyConI (DataD _ _ tvs _ _ _) -> pure (map (const RepresentationalR) tvs)
+        TyConI (NewtypeD _ _ tvs _ _ _) -> pure (map (const RepresentationalR) tvs)
+        TyConI (TySynD _ tvs _) -> pure (map (const RepresentationalR) tvs)
+        _ -> fail ("reifyRoles: " ++ show n ++ " is not a type constructor")
 
 -- | hsc: a constructor's field strictnesses, from the reified data/newtype declarations
 -- (newtype fields are always 'DecidedLazy', as in GHC; built-in list/unit/tuple constructors

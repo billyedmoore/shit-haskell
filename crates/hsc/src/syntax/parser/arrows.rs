@@ -851,10 +851,15 @@ impl UsedVars {
             Expr::AsPat(_, inner, _) | Expr::LazyPat(inner, _) | Expr::BangPat(inner, _) => {
                 self.visit_expr(inner);
             }
+            Expr::OrPat(alts, _) => {
+                for a in alts {
+                    self.visit_expr(a);
+                }
+            }
             Expr::Quote(..) | Expr::QuoteType(..) | Expr::QuotePat(..) | Expr::QuoteDecls(..) | Expr::NameQuote(..) | Expr::Splice(..) => {
                 self.all = true;
             }
-            Expr::IPVar(..) | Expr::Con(..) | Expr::Lit(..) | Expr::Wild(_) => {}
+            Expr::IPVar(..) | Expr::Con(..) | Expr::Lit(..) | Expr::Wild(_) | Expr::EmbType(..) => {}
         }
     }
 
@@ -864,7 +869,7 @@ impl UsedVars {
                 self.visit_expr(e);
                 self.visit_pat(inner);
             }
-            Pat::Con(_, args, _) | Pat::Tuple(args, _) | Pat::List(args, _) => {
+            Pat::Con(_, args, _) | Pat::Tuple(args, _) | Pat::List(args, _) | Pat::Or(args, _) => {
                 for a in args {
                     self.visit_pat(a);
                 }
@@ -876,7 +881,7 @@ impl UsedVars {
                     }
                 }
             }
-            Pat::As(_, inner, _) | Pat::Lazy(inner, _) | Pat::Bang(inner, _) | Pat::Sig(inner, _, _) => {
+            Pat::As(_, inner, _) | Pat::Lazy(inner, _) | Pat::Bang(inner, _) | Pat::Sig(inner, _, _) | Pat::PatSyn(_, inner, _, _) => {
                 self.visit_pat(inner);
             }
             Pat::OpChain(items, _) => {
@@ -889,7 +894,7 @@ impl UsedVars {
             Pat::Splice(..) => {
                 self.all = true;
             }
-            Pat::Var(..) | Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::TyArg(..) => {}
+            Pat::Var(..) | Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::TyArg(..) | Pat::EmbType(..) => {}
         }
     }
 

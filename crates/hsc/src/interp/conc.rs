@@ -70,6 +70,10 @@ pub fn has_foreign_exports() -> bool {
     HAS_FOREIGN_EXPORTS.load(Ordering::Relaxed)
 }
 
+pub fn enable_foreign_exports() {
+    HAS_FOREIGN_EXPORTS.store(true, Ordering::Relaxed);
+}
+
 /// The program's runtime, if one runs.
 pub fn runtime() -> Option<&'static super::Runtime> {
     let p = RUNTIME.load(Ordering::Relaxed) as *const super::Runtime;

@@ -215,6 +215,8 @@ pub enum CPlan {
     Generic(CCall, usize),
     /// A `foreign import ccall "dynamic"` call through a `FunPtr` in argument 0.
     Dynamic(CCall),
+    /// A `foreign import ccall "wrapper"` closure allocator (`bool` = callback returns `IO`).
+    Wrapper(CCall, bool),
 }
 
 #[derive(Clone, Copy)]
@@ -238,6 +240,9 @@ pub fn run_ccall(m: &mut Machine, id: usize, nargs: usize) -> Word {
         }
         CPlan::Dynamic(c) => {
             return super::prims_ffi::generic_dynamic(m, c.sig, c.ret, c.safe, c.interruptible).unwrap_or(0);
+        }
+        CPlan::Wrapper(c, cb_io) => {
+            return super::prims_ffi::make_wrapper(m, c.sig, c.ret, cb_io).unwrap_or(0);
         }
         CPlan::Safe(c, f) => {
             return super::prims_ffi::generic_call(m, f as *mut std::ffi::c_void, c.sig, c.ret, true, c.interruptible).unwrap_or(0);
@@ -270,6 +275,19 @@ pub fn run_ccall(m: &mut Machine, id: usize, nargs: usize) -> Word {
     if c.sym == "dynamic" {
         m.ccall_plans[id] = CPlan::Dynamic(c);
         return super::prims_ffi::generic_dynamic(m, c.sig, c.ret, c.safe, c.interruptible).unwrap_or(0);
+    }
+    if let Some(cb_io) = crate::ccall::parse_wrapper(c.sym) {
+        m.ccall_plans[id] = CPlan::Wrapper(c, cb_io);
+        return super::prims_ffi::make_wrapper(m, c.sig, c.ret, cb_io).unwrap_or(0);
+    }
+    if c.sym == "freeHaskellFunctionPtr" {
+        if let Some(r) = super::prims_ffi::run(m, c.sym, nargs) {
+            m.ccall_plans[id] = CPlan::Own(c);
+            return r;
+        }
+        if std::mem::take(&mut m.prim_failed) {
+            return 0;
+        }
     }
     if c.safe {
         if let Some(f) = crate::ccall::resolve(name) {
@@ -327,6 +345,17 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Word {
                 crate::ccall::is_interruptible(name),
             )
             .unwrap_or(0);
+        }
+        if let Some(cb_io) = crate::ccall::parse_wrapper(&sym) {
+            return super::prims_ffi::make_wrapper(m, &sig, ret, cb_io).unwrap_or(0);
+        }
+        if sym == "freeHaskellFunctionPtr" {
+            if let Some(r) = super::prims_ffi::run(m, &sym, nargs) {
+                return r;
+            }
+            if std::mem::take(&mut m.prim_failed) {
+                return 0;
+            }
         }
         // A safe call of a C function goes to C (so that other threads run meanwhile), not to the
         // runtime's own version of it.

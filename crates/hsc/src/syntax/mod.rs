@@ -124,6 +124,8 @@ pub fn parse_module_source(src: &str, flags: &[String]) -> Result<(ast::Module, 
         lexed.pragmas.iter().filter(|p| (p.name == "INLINE" || p.name == "NOINLINE") && p.col > 1).cloned().collect();
     let complete_pragmas: Vec<lexer::Pragma> =
         lexed.pragmas.iter().filter(|p| p.name == "COMPLETE").cloned().collect();
+    let deprecated_pragmas: Vec<lexer::Pragma> =
+        lexed.pragmas.iter().filter(|p| p.name == "DEPRECATED").cloned().collect();
     exts.unknown_pragmas = lexed.unknown_pragmas;
     let mut tokens = lexed.tokens;
     if exts.is_on("QuasiQuotes") {
@@ -237,7 +239,93 @@ pub fn parse_module_source(src: &str, flags: &[String]) -> Result<(ast::Module, 
             .map_err(|e| at(e.line, e.col, e.msg))?;
         module.decls.push(decl);
     }
+    for p in deprecated_pragmas {
+        if let Some((names, msg)) = parse_deprecation(&p.body, &exts) {
+            module.deprecations.push((names, msg, Loc { line: p.line, col: p.col }));
+        }
+    }
     Ok((module, exts))
+}
+
+/// Parses a top-level `{-# DEPRECATED [in "cat"] [data|type] name, ... "msg" | ["msg", ...] #-}`
+/// pragma body. Returns `None` for module-header / export-item deprecations that have no names.
+fn parse_deprecation(body: &str, exts: &Extensions) -> Option<(Vec<(Option<bool>, String)>, String)> {
+    use token::{Kw, Tok};
+    let lexed = lexer::lex_for_module(body, exts).ok()?;
+    let toks: Vec<&Tok> = lexed.tokens.iter().map(|t| &t.tok).filter(|t| !matches!(t, Tok::Eof)).collect();
+    let mut i = 0;
+    // Optional category: `in "x-cat"`
+    if matches!(toks.get(i), Some(Tok::Kw(Kw::In))) && matches!(toks.get(i + 1), Some(Tok::Str(_))) {
+        i += 2;
+    }
+    // Module-level or export-item deprecations start directly with the message string or list.
+    if matches!(toks.get(i), None | Some(Tok::Str(_)) | Some(Tok::Special('['))) {
+        return None;
+    }
+    let mut names = Vec::new();
+    while i < toks.len() && !matches!(toks[i], Tok::Str(_) | Tok::Special('[')) {
+        let ns = match toks[i] {
+            Tok::Kw(Kw::Data) => {
+                i += 1;
+                Some(true)
+            }
+            Tok::Kw(Kw::Type) => {
+                i += 1;
+                Some(false)
+            }
+            _ => None,
+        };
+        let name = match toks.get(i) {
+            Some(Tok::VarId(s) | Tok::ConId(s) | Tok::VarSym(s) | Tok::ConSym(s)) => {
+                i += 1;
+                s.clone()
+            }
+            Some(Tok::Special('(')) => {
+                i += 1;
+                let s = match toks.get(i) {
+                    Some(Tok::VarSym(s) | Tok::ConSym(s) | Tok::VarId(s) | Tok::ConId(s)) => {
+                        i += 1;
+                        s.clone()
+                    }
+                    _ => return None,
+                };
+                if !matches!(toks.get(i), Some(Tok::Special(')'))) {
+                    return None;
+                }
+                i += 1;
+                s
+            }
+            _ => return None,
+        };
+        names.push((ns, name));
+        if matches!(toks.get(i), Some(Tok::Special(','))) {
+            i += 1;
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    let msg = match toks.get(i) {
+        Some(Tok::Str(s)) => s.clone(),
+        Some(Tok::Special('[')) => {
+            i += 1;
+            let mut parts = Vec::new();
+            while let Some(tok) = toks.get(i) {
+                match tok {
+                    Tok::Str(s) => {
+                        parts.push(s.as_str());
+                        i += 1;
+                    }
+                    Tok::Special(',') => i += 1,
+                    Tok::Special(']') => break,
+                    _ => return None,
+                }
+            }
+            parts.join("\n")
+        }
+        _ => return None,
+    };
+    Some((names, msg))
 }
 
 /// With Template Haskell quotes on, `[|`, `[e|`, `[d|`, `[t|`, `[p|`, `[||` and `|]`, `||]`

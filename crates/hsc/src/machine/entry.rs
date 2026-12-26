@@ -161,6 +161,7 @@ pub unsafe fn run(table: *const NativeTable) -> i32 {
     HAS_FOREIGN_EXPORTS.store(m.has_foreign_exports(), std::sync::atomic::Ordering::Relaxed);
     ON_MACHINE_THREAD.with(|c| c.set(true));
     crate::ccall::set_native_export_call(export_call);
+    crate::ccall::set_native_wrapper_call(wrapper_call);
     m.cafs = super::caf::Cafs::new(super::caf::Raw {
         pool: t.caf_pool,
         sets: t.caf_sets,
@@ -279,12 +280,7 @@ thread_local! {
     static ON_MACHINE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The native runtime's foreign export call (see `crate::ccall::hsc_fexport_call`), for the
-/// program machine of this OS thread.
-///
-/// # Safety
-/// `ints`/`floats` hold the export's arguments, as its C stub packs them.
-unsafe fn export_call(name: &str, ints: *const u64, floats: *const f64) -> Result<u64, String> {
+unsafe fn current_callback_machine() -> Result<&'static mut Machine, String> {
     let mp = if super::smp::is_active() {
         super::current()
     } else if ON_MACHINE_THREAD.with(|c| c.get()) {
@@ -295,11 +291,18 @@ unsafe fn export_call(name: &str, ints: *const u64, floats: *const f64) -> Resul
     if mp.is_null() {
         return Err("called from a thread the runtime does not run (not supported)".into());
     }
-    let m = &mut *mp;
-    let (args, ret, io, _) = crate::core::foreign_export(name).ok_or("not an export")?;
-    if m.rts_global(name).is_none() {
-        return Err("not in the program".into());
-    }
+    Ok(&mut *mp)
+}
+
+unsafe fn invoke_native_callback(
+    m: &mut Machine,
+    args: &str,
+    ret: char,
+    io: bool,
+    ints: *const u64,
+    floats: *const f64,
+    lookup_fn: impl FnOnce(&Machine) -> Word,
+) -> Result<u64, String> {
     // The argument boxes are made without a collection between them (none holds the others).
     m.reserve(4 * args.len() + 8);
     let mut vals: Vec<Word> = Vec::with_capacity(args.len() + 1);
@@ -325,8 +328,11 @@ unsafe fn export_call(name: &str, ints: *const u64, floats: *const f64) -> Resul
         // The state token.
         vals.push(0);
     }
-    // Looked up after the boxes: making them may have moved it.
-    let f = m.rts_global(name).unwrap_or(0);
+    // Looked up after the boxes: making them may have moved it during GC.
+    let f = lookup_fn(m);
+    if f == 0 {
+        return Err("callback closure was freed".into());
+    }
     let result = if vals.is_empty() { m.force(f) } else { m.apply_nested(f, &vals).and_then(|r| m.force(r)) };
     let mut r = result.ok_or("uncaught exception")?;
     if io {
@@ -337,6 +343,44 @@ unsafe fn export_call(name: &str, ints: *const u64, floats: *const f64) -> Resul
         return Ok(0);
     }
     super::prims_ffi::c_word(m, r, ret).ok_or_else(|| "uncaught exception".into())
+}
+
+/// The native runtime's foreign export call (see `crate::ccall::hsc_fexport_call`), for the
+/// program machine of this OS thread.
+///
+/// # Safety
+/// `ints`/`floats` hold the export's arguments, as its C stub packs them.
+unsafe fn export_call(name: &str, ints: *const u64, floats: *const f64) -> Result<u64, String> {
+    let m = current_callback_machine()?;
+    let (args, ret, io, _) = crate::core::foreign_export(name).ok_or("not an export")?;
+    if m.rts_global(name).is_none() {
+        return Err("not in the program".into());
+    }
+    invoke_native_callback(m, args, ret, io, ints, floats, |m| m.rts_global(name).unwrap_or(0))
+}
+
+/// The native runtime's `foreign import ccall "wrapper"` callback (see `crate::ccall::hsc_wrapper_dispatch`).
+///
+/// # Safety
+/// `ints`/`floats` hold the callback's arguments according to `args`.
+unsafe fn wrapper_call(
+    stable_idx: usize,
+    args: &str,
+    ret: char,
+    io: bool,
+    ints: *const u64,
+    floats: *const f64,
+) -> Result<u64, String> {
+    let m = current_callback_machine()?;
+    invoke_native_callback(m, args, ret, io, ints, floats, |m| {
+        if stable_idx == 0 {
+            0
+        } else if super::smp::is_active() {
+            super::smp::deref_stable_ptr(stable_idx)
+        } else {
+            m.stable.get(stable_idx).copied().unwrap_or(0)
+        }
+    })
 }
 
 

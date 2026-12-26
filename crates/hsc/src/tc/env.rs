@@ -685,4 +685,10 @@ pub struct Env {
     pub values: EnvMap<Scheme>,
     /// Record field name to (constructor, position) pairs.
     pub fields: EnvMap<Vec<(String, usize)>>,
+    /// Explicit role annotations (`type role T r1 r2 ...`) by global type constructor name.
+    pub tycon_roles: EnvMap<Vec<crate::syntax::ast::Role>>,
+    /// `{-# COMPLETE con1, con2, ... [:: TyCon] #-}` sets (global names).
+    pub complete_sets: Vec<(Vec<String>, Option<String>)>,
+    /// Required constraints from `pattern P :: req => ... -> res` signatures, keyed by global patsyn name.
+    pub patsyn_req: EnvMap<Scheme>,
 }

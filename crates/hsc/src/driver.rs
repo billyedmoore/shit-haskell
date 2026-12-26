@@ -1670,15 +1670,36 @@ impl Driver {
                 Some((key, name, scheme.clone(), signature_loc))
             })
             .collect();
-        let boot_class_defaults: Vec<_> = if completing_boot {
+        let boot_data: Vec<_> = if completing_boot {
+            parsed.decls.iter().filter_map(|decl| {
+                let Decl::Data(dd) = decl else { return None };
+                let key = format!("{module}.{}", dd.name);
+                let boot_tc = self.checker.env.tycons.get(&key)?.clone();
+                let boot_is_newtype = self.checker.env.data_decls.get(&key).map(|(_, d)| d.newtype);
+                let boot_con_schemes: Vec<_> = boot_tc.cons.iter()
+                    .filter_map(|c| self.checker.env.datacons.get(c).map(|dc| (c.clone(), dc.scheme.clone())))
+                    .collect();
+                Some((key, dd.name.clone(), dd.loc, boot_tc, boot_is_newtype, boot_con_schemes))
+            }).collect()
+        } else {
+            Vec::new()
+        };
+        let boot_families: Vec<_> = if completing_boot {
+            parsed.decls.iter().filter_map(|decl| {
+                let Decl::TypeFamily { name, loc, .. } = decl else { return None };
+                let key = format!("{module}.{name}");
+                let boot_fam = self.checker.env.families.get(&key)?;
+                Some((key, name.clone(), *loc, boot_fam.arity))
+            }).collect()
+        } else {
+            Vec::new()
+        };
+        let boot_classes: Vec<_> = if completing_boot {
             parsed.decls.iter().filter_map(|decl| {
                 let Decl::Class(class) = decl else { return None };
                 let key = format!("{module}.{}", class.name);
-                let boot = self.checker.class(&key)?;
-                let methods = boot.methods.iter()
-                    .map(|(method, _)| (method.clone(), boot.defaults.contains_key(method)))
-                    .collect::<Vec<_>>();
-                Some((key, class.name.clone(), class.loc, methods))
+                let boot = self.checker.class(&key)?.clone();
+                Some((key, class.name.clone(), class.loc, boot))
             }).collect()
         } else {
             Vec::new()
@@ -1727,6 +1748,50 @@ impl Driver {
                     }
                 }
             }
+            for (key, name, loc, boot_tc, boot_is_newtype, boot_con_schemes) in boot_data {
+                let Some(full_tc) = self.checker.env.tycons.get(&key) else { continue };
+                if boot_tc.arity != full_tc.arity {
+                    return Err(crate::diagnostic::error(&shown, Some(&src), loc, &format!(
+                        "Type constructor ‘{name}’ has different arity from its hs-boot declaration\nImplementation: {name} takes {} type parameter(s)\nHs-boot file:   {name} takes {} type parameter(s)",
+                        full_tc.arity, boot_tc.arity,
+                    )));
+                }
+                if !boot_tc.is_boot_abstract {
+                    let full_is_newtype = self.checker.env.data_decls.get(&key).map(|(_, d)| d.newtype);
+                    if boot_is_newtype.is_some() && full_is_newtype.is_some() && boot_is_newtype != full_is_newtype {
+                        let kind = |nt| if nt { "newtype" } else { "data" };
+                        return Err(crate::diagnostic::error(&shown, Some(&src), loc, &format!(
+                            "Type constructor ‘{name}’ differs from its hs-boot declaration\nImplementation: {}\nHs-boot file:   {}",
+                            kind(full_is_newtype.unwrap()), kind(boot_is_newtype.unwrap()),
+                        )));
+                    }
+                    if boot_tc.cons != full_tc.cons {
+                        return Err(crate::diagnostic::error(&shown, Some(&src), loc, &format!(
+                            "Data constructors of ‘{name}’ differ from its hs-boot declaration"
+                        )));
+                    }
+                    for (cname, bscheme) in boot_con_schemes {
+                        let Some(fdc) = self.checker.env.datacons.get(&cname) else { continue };
+                        let bty = self.checker.normalize(&bscheme.ty);
+                        let fty = self.checker.normalize(&fdc.scheme.ty);
+                        if bscheme.nvars != fdc.scheme.nvars || bty != fty || bscheme.preds != fdc.scheme.preds {
+                            return Err(crate::diagnostic::error(&shown, Some(&src), loc, &format!(
+                                "Data constructor ‘{}’ of ‘{name}’ differs from its hs-boot declaration",
+                                crate::tc::types::unqualify(&cname),
+                            )));
+                        }
+                    }
+                }
+            }
+            for (key, name, loc, boot_arity) in boot_families {
+                let Some(full_fam) = self.checker.env.families.get(&key) else { continue };
+                if boot_arity != full_fam.arity {
+                    return Err(crate::diagnostic::error(&shown, Some(&src), loc, &format!(
+                        "Type family ‘{name}’ has different arity from its hs-boot declaration\nImplementation: {name} takes {} parameter(s)\nHs-boot file:   {name} takes {} parameter(s)",
+                        full_fam.arity, boot_arity,
+                    )));
+                }
+            }
             for (key, name, boot_scheme, signature_loc) in boot_values {
                 let Some(full_scheme) = self.checker.env.values.get(&key) else { continue };
                 if !comparable_boot_signature(full_scheme, signature_loc.is_some()) {
@@ -1747,14 +1812,55 @@ impl Driver {
                     )));
                 }
             }
-            for (key, class, loc, methods) in boot_class_defaults {
-                let Some(full) = self.checker.class(&key) else { continue };
-                for (method, boot_default) in methods {
-                    let full_default = full.defaults.contains_key(&method);
-                    if full_default == boot_default || !full.methods.iter().any(|(name, _)| name == &method) {
+            for (key, class, loc, boot_cls) in boot_classes {
+                let Some(full) = self.checker.class(&key).cloned() else { continue };
+                if boot_cls.nparams != full.nparams {
+                    return Err(crate::diagnostic::error(&shown, Some(&src), loc, &format!(
+                        "Class ‘{class}’ has different arity from its hs-boot declaration"
+                    )));
+                }
+                if !boot_cls.supers.is_empty() || !boot_cls.methods.is_empty() {
+                    let norm_preds = |preds: &[crate::tc::types::Pred]| -> Vec<(String, Vec<crate::tc::types::Ty>)> {
+                        preds.iter().map(|p| (p.class.clone(), p.args.iter().map(|a| self.checker.normalize(a)).collect())).collect()
+                    };
+                    let bsupers = norm_preds(&boot_cls.supers);
+                    let fsupers = norm_preds(&full.supers);
+                    if bsupers.len() != fsupers.len() || !bsupers.iter().all(|p| fsupers.contains(p)) {
+                        return Err(crate::diagnostic::error(&shown, Some(&src), loc, &format!(
+                            "Superclasses of class ‘{class}’ differ from its hs-boot declaration"
+                        )));
+                    }
+                }
+                if !boot_cls.methods.is_empty() {
+                    if boot_cls.methods.len() != full.methods.len() {
+                        return Err(crate::diagnostic::error(&shown, Some(&src), loc, &format!(
+                            "Methods of class ‘{class}’ differ from its hs-boot declaration"
+                        )));
+                    }
+                    for (mkey, bscheme) in &boot_cls.methods {
+                        let Some((_, fscheme)) = full.methods.iter().find(|(n, _)| n == mkey) else {
+                            return Err(crate::diagnostic::error(&shown, Some(&src), loc, &format!(
+                                "Method ‘{}’ of class ‘{class}’ is missing from the implementing module",
+                                crate::tc::types::unqualify(mkey),
+                            )));
+                        };
+                        let bty = self.checker.normalize(&bscheme.ty);
+                        let fty = self.checker.normalize(&fscheme.ty);
+                        if bscheme.nvars != fscheme.nvars || bty != fty || bscheme.preds != fscheme.preds {
+                            return Err(crate::diagnostic::error(&shown, Some(&src), loc, &format!(
+                                "The type of method ‘{}’ in class ‘{class}’ differs from its hs-boot declaration",
+                                crate::tc::types::unqualify(mkey),
+                            )));
+                        }
+                    }
+                }
+                for (method, _) in &boot_cls.methods {
+                    let boot_default = boot_cls.defaults.contains_key(method);
+                    let full_default = full.defaults.contains_key(method);
+                    if full_default == boot_default || !full.methods.iter().any(|(name, _)| name == method) {
                         continue;
                     }
-                    let method = crate::tc::types::unqualify(&method);
+                    let method = crate::tc::types::unqualify(method);
                     let status = |has_default| if has_default { "has a default" } else { "has no default" };
                     return Err(crate::diagnostic::error(&shown, Some(&src), loc, &format!(
                         "The default for method ‘{method}’ in class ‘{class}’ differs from its hs-boot declaration\nImplementation: {}\nHs-boot file:   {}",
@@ -2003,8 +2109,9 @@ impl Driver {
             }
         }
         let mut recorded: Option<Vec<(char, String)>> = if replay.is_none() { Some(Vec::new()) } else { None };
-        let groups_end = self.expand_decl_splices(m, exts, path, &mut recorded, replay.as_mut())?;
-        self.expand_expr_splices(m, exts, path, groups_end, Some(&mut recorded), replay.as_mut())?;
+        let mut q_state: Option<crate::th::QVal> = None;
+        let groups_end = self.expand_decl_splices(m, exts, path, &mut recorded, replay.as_mut(), &mut q_state)?;
+        self.expand_expr_splices(m, exts, path, groups_end, Some(&mut recorded), replay.as_mut(), &mut q_state)?;
         if let Some(recs) = recorded {
             if !recs.is_empty() {
                 self.recorded_splices.insert(m.name.clone(), recs);
@@ -2025,6 +2132,7 @@ impl Driver {
         path: &Path,
         recorded: &mut Option<Vec<(char, String)>>,
         mut replay: Option<&mut VecDeque<(char, String)>>,
+        q_state: &mut Option<crate::th::QVal>,
     ) -> Result<usize, String> {
         let allow_th = exts.is_on("TemplateHaskell");
         let allow_qq = exts.is_on("QuasiQuotes");
@@ -2085,7 +2193,7 @@ impl Driver {
             // The declarations before the splice(s) may have expression splices of their own
             // (which may also call `addTopDecls`, shifting the splice index).
             let mut before = Module { decls: m.decls[..i].to_vec(), ..m.clone() };
-            self.expand_expr_splices(&mut before, exts, path, groups_end, Some(recorded), replay.as_deref_mut())?;
+            self.expand_expr_splices(&mut before, exts, path, groups_end, Some(recorded), replay.as_deref_mut(), q_state)?;
             m.decls.splice(..i, before.decls.iter().cloned());
             let i = before.decls.len();
             if let Some(q) = replay.as_deref_mut() {
@@ -2137,8 +2245,10 @@ impl Driver {
             if batch.len() > 1 && skip_batch == 0 {
                 let bodies: Vec<&crate::syntax::ast::Expr> = batch.iter().map(|s| &s.body).collect();
                 if self.quoted_classes(&bodies, &[], "", &[], &[]).is_empty() {
-                    if let Ok((generated, recs)) = self.run_decl_splice_batch(m, &before.decls, &batch, exts, path) {
+                    let mut trial_q = q_state.clone();
+                    if let Ok((generated, recs)) = self.run_decl_splice_batch(m, &before.decls, &batch, exts, path, &mut trial_q) {
                         if !has_duplicate_decl_names(&generated) {
+                            *q_state = trial_q;
                             if let Some(list) = recorded {
                                 if let Some(lines) = recs {
                                     list.extend(lines.into_iter().map(|s| ('D', s)));
@@ -2155,7 +2265,7 @@ impl Driver {
                 }
             }
             skip_batch = skip_batch.saturating_sub(1);
-            let (generated, recs) = self.run_decl_splice_batch(m, &before.decls, &batch[..1], exts, path)?;
+            let (generated, recs) = self.run_decl_splice_batch(m, &before.decls, &batch[..1], exts, path, q_state)?;
             if let Some(list) = recorded {
                 if let Some(lines) = recs {
                     list.extend(lines.into_iter().map(|s| ('D', s)));
@@ -2178,6 +2288,7 @@ impl Driver {
         splices: &[crate::th::Splice],
         exts: &Extensions,
         path: &Path,
+        q_state: &mut Option<crate::th::QVal>,
     ) -> Result<(Vec<Decl>, Option<Vec<String>>), String> {
         // Splices and quasi-quotations inside a declaration splice's body run first, as in GHC
         // (e.g. `share [mkPersist sqlSettings] [persistLowerCase|...|]`): expanding them here
@@ -2204,7 +2315,7 @@ impl Driver {
                     loc: s.loc,
                 });
             }
-            self.expand_expr_splices(&mut tmp, exts, path, before.len(), None, None)?;
+            self.expand_expr_splices(&mut tmp, exts, path, before.len(), None, None, q_state)?;
             let body_end = before.len() + expanded_splices.len();
             if tmp.decls.len() > body_end {
                 extra_top_decls = tmp.decls.split_off(body_end);
@@ -2229,22 +2340,31 @@ impl Driver {
         classes.extend(reached);
         let table = crate::th::reify_table(before, &m.name, &imported, classes, first);
         let lookup_data = crate::rename::splice_scope(m, before, exts, &self.ifaces);
-        let setup = crate::th::splice_setup(&exts.names(), &self.splice_fixities(before, &m.name, &imported), &lookup_data, first);
+        let setup = crate::th::splice_setup(
+            &exts.names(),
+            &self.splice_fixities(before, &m.name, &imported),
+            &self.splice_roles(before, &m.name, &imported, exts),
+            &lookup_data,
+            first,
+        );
         let smod = crate::th::decl_splices_module(m, before.to_vec(), &expanded_splices, table, setup, &path.display().to_string());
         let mark = self.binds.len();
         let user_module = self.checker.user_module;
         let saved_env = self.checker.env.clone();
         let saved_kinds = self.checker.kinds.clone();
         let saved_families = self.checker.metas.families.clone();
-        let run = (|| -> Result<(Vec<Decl>, Option<Vec<String>>), String> {
+        let q_in = q_state.clone();
+        let run = (|| -> Result<(Vec<Decl>, Option<Vec<String>>, Option<crate::th::QVal>), String> {
             let mut sex = exts.clone();
             sex.safe_mode = crate::syntax::extensions::SafeMode::None;
             self.compile_module(smod, sex, path, None, None)?;
-            let pre = self.reify_values(&m.name, exts, path, first)?;
+            let pre = self.reify_values(&m.name, true, &bodies, &m.imports, &bind_names, exts, path, first)?;
             let pre_io = pre.as_ref().map(|p| format!("{p}IO"));
-            match crate::th::run_decl_splices(&self.binds, &|b| self.program_c_code(b, &[]), &m.name, locs.clone(), pre) {
+            match crate::th::run_decl_splices(&self.binds, &|b| self.program_c_code(b, &[]), &m.name, locs.clone(), pre, q_in.clone()) {
                 Err(e) if e == crate::th::SPLICE_BUDGET => {
-                    self.native_splices(&m.name, expanded_splices.len(), pre_io).and_then(|out| crate::th::native_decs(&out, locs))
+                    self.native_splices(&m.name, expanded_splices.len(), pre_io)
+                        .and_then(|out| crate::th::native_decs(&out, locs))
+                        .map(|(ds, recs)| (ds, recs, q_in))
                 }
                 r => r,
             }
@@ -2258,7 +2378,8 @@ impl Driver {
         self.checker.metas.families = saved_families;
         self.binds.truncate(mark);
         self.remove_iface(&m.name);
-        let (mut generated, mut recs) = run?;
+        let (mut generated, mut recs, next_q) = run?;
+        *q_state = next_q;
         if !extra_top_decls.is_empty() {
             generated.extend(extra_top_decls);
             recs = None;
@@ -2365,27 +2486,120 @@ impl Driver {
     /// Compiles the module that gives `reify` the types of the values of `module` checked so far
     /// (the declarations before its splices), answering the binding that sets them; the caller
     /// drops the module's bindings with the splice module's.
-    fn reify_values(&mut self, module: &str, exts: &Extensions, path: &Path, loc: crate::syntax::ast::Loc) -> Result<Option<String>, String> {
-        let prefix = format!("{module}.");
-        let mut values: Vec<(String, crate::tc::types::Scheme)> = self
-            .checker
-            .env
-            .values
-            .iter()
-            .filter_map(|(k, s)| {
-                let occ = k.strip_prefix(&prefix)?;
-                let plain = occ.starts_with(|c: char| c.is_lowercase() || c == '_') && occ.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '\'');
-                (plain && !occ.starts_with("hsc'")).then(|| (occ.to_string(), s.clone()))
-            })
-            .collect();
+    fn reify_values(
+        &mut self,
+        module: &str,
+        include_own: bool,
+        bodies: &[&crate::syntax::ast::Expr],
+        imports: &[crate::syntax::ast::Import],
+        bind_names: &[(bool, String, String)],
+        exts: &Extensions,
+        path: &Path,
+        loc: crate::syntax::ast::Loc,
+    ) -> Result<Option<String>, String> {
+        let mut values: Vec<(String, String, crate::tc::types::Scheme)> = Vec::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut push_val = |def_mod: &str, occ: &str, s: &crate::tc::types::Scheme| {
+            if occ.starts_with("hsc'") || occ.starts_with('$') {
+                return;
+            }
+            let key = (def_mod.to_string(), occ.to_string());
+            if seen.insert(key.clone()) {
+                values.push((key.0, key.1, s.clone()));
+            }
+        };
+        if include_own {
+            let prefix = format!("{module}.");
+            for (k, s) in &self.checker.env.values {
+                if let Some(occ) = k.strip_prefix(&prefix) {
+                    let plain = occ.starts_with(|c: char| c.is_lowercase() || c == '_')
+                        && occ.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '\'');
+                    if plain {
+                        push_val(module, occ, s);
+                    }
+                }
+            }
+        }
+        // Collect cross-module values referenced via quoted names ('foo), embedded TH names in
+        // splice helpers (mkNameG_v / NameG VarName / lookupValueName), or string literals.
+        let mut wants: Vec<(Option<String>, String)> = Vec::new();
+        for (is_tc, m, o) in bind_names {
+            if !*is_tc {
+                wants.push(((!m.is_empty()).then(|| m.clone()), o.clone()));
+            }
+        }
+        for q in crate::th::quoted_values(bodies) {
+            let qual = q.qual.as_deref().map(|m| m.trim_start_matches("%G:").to_string());
+            wants.push((qual, q.name));
+        }
+        for s in crate::th::splice_string_lits(bodies) {
+            let (qual, occ) = match s.rfind('.') {
+                Some(i) if i > 0 && s[..i].chars().next().is_some_and(char::is_uppercase) && i + 1 < s.len() => {
+                    (Some(s[..i].to_string()), &s[i + 1..])
+                }
+                _ => (None, s.as_str()),
+            };
+            if occ.starts_with(|c: char| c.is_lowercase() || c == '_') {
+                wants.push((qual, occ.to_string()));
+            }
+        }
+        for (qual, occ) in wants {
+            if let Some(m) = qual {
+                let full = format!("{m}.{occ}");
+                if let Some(s) = self.checker.env.values.get(&full) {
+                    push_val(&m, &occ, s);
+                } else if let Some(iface) = self.ifaces.get(&m) {
+                    for e in &iface.exports {
+                        if e.kind.is_value() && e.occ() == occ {
+                            let gfull = format!("{}.{}", e.global.module, e.global.name);
+                            if let Some(s) = self.checker.env.values.get(&gfull) {
+                                push_val(&e.global.module, &e.global.name, s);
+                            }
+                        }
+                    }
+                }
+                // Also resolve through import aliases (e.g. `import Foo as F` -> `F.bar`).
+                for imp in imports {
+                    let alias = imp.alias.as_deref().unwrap_or(imp.module.as_str());
+                    if alias == m {
+                        if let Some(iface) = self.ifaces.get(&imp.module) {
+                            for e in &iface.exports {
+                                if e.kind.is_value() && e.occ() == occ {
+                                    let gfull = format!("{}.{}", e.global.module, e.global.name);
+                                    if let Some(s) = self.checker.env.values.get(&gfull) {
+                                        push_val(&e.global.module, &e.global.name, s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for imp in imports {
+                    if imp.qualified {
+                        continue;
+                    }
+                    if let Some(iface) = self.ifaces.get(&imp.module) {
+                        for e in &iface.exports {
+                            if e.kind.is_value() && e.occ() == occ {
+                                let gfull = format!("{}.{}", e.global.module, e.global.name);
+                                if let Some(s) = self.checker.env.values.get(&gfull) {
+                                    push_val(&e.global.module, &e.global.name, s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if values.is_empty() {
             return Ok(None);
         }
-        values.sort_by(|a, b| a.0.cmp(&b.0));
+        values.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let name = format!("HscReifyValues{}", COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        let refs: Vec<(String, &crate::tc::types::Scheme)> = values.iter().map(|(n, s)| (n.clone(), s)).collect();
-        let vm = crate::th::reify_values_module(&refs, module, &name, loc);
+        let refs: Vec<(String, String, &crate::tc::types::Scheme)> = values.iter().map(|(m, n, s)| (m.clone(), n.clone(), s)).collect();
+        let vm = crate::th::reify_values_module(&refs, &name, loc);
         let mut exts = exts.clone();
         exts.safe_mode = crate::syntax::extensions::SafeMode::None;
         exts.apply("NoImplicitPrelude")?;
@@ -2448,6 +2662,11 @@ impl Driver {
                 Expr::App(f, a) | Expr::ViewPat(f, a, _) => {
                     collect_vars(f, out);
                     collect_vars(a, out);
+                }
+                Expr::OrPat(alts, _) => {
+                    for a in alts {
+                        collect_vars(a, out);
+                    }
                 }
                 Expr::OpChain(items, _) => {
                     for it in items {
@@ -2640,7 +2859,7 @@ impl Driver {
             }
             match c {
                 Core::Con(n, _) | Core::Var(n) if n.ends_with(".TcClsName") => Some(true),
-                Core::Con(n, _) | Core::Var(n) if n.ends_with(".DataName") => Some(false),
+                Core::Con(n, _) | Core::Var(n) if n.ends_with(".DataName") || n.ends_with(".VarName") => Some(false),
                 Core::Var(v) => locals
                     .get(v.as_str())
                     .or_else(|| binds.get(v.as_str()))
@@ -2770,7 +2989,7 @@ impl Driver {
                 Core::App(..) => {
                     let (head, args) = split_core_apps(c);
                     if let Core::Var(f) = head {
-                        if args.len() == 3 && (f.ends_with(".mkNameG_tc") || f.ends_with(".mkNameG_d")) {
+                        if args.len() == 3 && (f.ends_with(".mkNameG_tc") || f.ends_with(".mkNameG_d") || f.ends_with(".mkNameG_v")) {
                             if let (Some(m), Some(o)) = (
                                 core_str(args[1], locals, binds, 0),
                                 core_str(args[2], locals, binds, 0),
@@ -3436,6 +3655,167 @@ impl Driver {
         out
     }
 
+    /// The resolved roles (explicit annotations and inferred roles) for local and imported types
+    /// that a splice may query via `reifyRoles`.
+    fn splice_roles(
+        &self,
+        own: &[Decl],
+        module: &str,
+        imported: &[(String, crate::syntax::ast::DataDecl)],
+        exts: &Extensions,
+    ) -> Vec<(String, String, Vec<crate::syntax::ast::Role>)> {
+        use crate::syntax::ast::{ConFields, DataDecl, Role, Type, TypeOpItem};
+        fn collect_tvs(ty: &Type, out: &mut HashSet<String>) {
+            match ty {
+                Type::Var(v, _) => {
+                    out.insert(v.clone());
+                }
+                Type::App(a, b) | Type::Fun(a, b) | Type::Sig(a, b) => {
+                    collect_tvs(a, out);
+                    collect_tvs(b, out);
+                }
+                Type::MultFun(a, m, b) => {
+                    collect_tvs(a, out);
+                    collect_tvs(m, out);
+                    collect_tvs(b, out);
+                }
+                Type::List(inner, _) => collect_tvs(inner, out),
+                Type::Tuple(ts, _) => {
+                    for t in ts {
+                        collect_tvs(t, out);
+                    }
+                }
+                Type::Forall { binders, body, .. } => {
+                    for b in binders {
+                        if let Some(k) = &b.kind {
+                            collect_tvs(k, out);
+                        }
+                    }
+                    collect_tvs(body, out);
+                }
+                Type::Qual(ctx, body) => {
+                    for c in ctx {
+                        collect_tvs(c, out);
+                    }
+                    collect_tvs(body, out);
+                }
+                Type::OpChain(items, _) => {
+                    for item in items {
+                        if let TypeOpItem::Operand(t) = item {
+                            collect_tvs(t, out);
+                        }
+                    }
+                }
+                Type::Con(..) | Type::Lit(..) | Type::Wild(_) | Type::Splice(..) => {}
+            }
+        }
+        fn local_invisible_kind_count(dd: &DataDecl, has_kind_sig: bool, poly_kinds: bool) -> usize {
+            if !poly_kinds || has_kind_sig {
+                return 0;
+            }
+            let visible: HashSet<&str> = dd.tyvars.iter().map(|tv| tv.name.as_str()).collect();
+            let mut explicit_kvars: HashSet<String> = HashSet::new();
+            for tv in &dd.tyvars {
+                if let Some(k) = &tv.kind {
+                    collect_tvs(k, &mut explicit_kvars);
+                }
+            }
+            explicit_kvars.retain(|k| !visible.contains(k.as_str()));
+            let mut used: HashSet<String> = HashSet::new();
+            for c in &dd.context {
+                collect_tvs(c, &mut used);
+            }
+            for con in &dd.cons {
+                for c in &con.context {
+                    collect_tvs(c, &mut used);
+                }
+                match &con.fields {
+                    ConFields::Positional(fs) => {
+                        for f in fs {
+                            collect_tvs(&f.ty, &mut used);
+                        }
+                    }
+                    ConFields::Record(rfs) => {
+                        for (_, f) in rfs {
+                            collect_tvs(&f.ty, &mut used);
+                        }
+                    }
+                }
+                if let Some(res) = &con.gadt_result {
+                    collect_tvs(res, &mut used);
+                }
+            }
+            let unannotated_phantom = dd
+                .tyvars
+                .iter()
+                .filter(|tv| tv.kind.is_none() && !used.contains(&tv.name))
+                .count();
+            explicit_kvars.len() + unannotated_phantom
+        }
+        let mut out = Vec::new();
+        let mut local_annots: HashMap<String, Vec<Role>> = HashMap::new();
+        let mut local_kind_sigs: HashSet<String> = HashSet::new();
+        let mut local_datas: Vec<&DataDecl> = Vec::new();
+        fn walk<'a>(
+            ds: &'a [Decl],
+            annots: &mut HashMap<String, Vec<Role>>,
+            kind_sigs: &mut HashSet<String>,
+            datas: &mut Vec<&'a DataDecl>,
+        ) {
+            for d in ds {
+                match d {
+                    Decl::RoleAnnotation { name, roles, .. } => {
+                        annots.insert(name.name.clone(), roles.clone());
+                    }
+                    Decl::KindSig { name, .. } => {
+                        kind_sigs.insert(name.clone());
+                    }
+                    Decl::Data(dd) => {
+                        datas.push(dd);
+                    }
+                    Decl::Many(inner) => walk(inner, annots, kind_sigs, datas),
+                    _ => {}
+                }
+            }
+        }
+        walk(own, &mut local_annots, &mut local_kind_sigs, &mut local_datas);
+        let poly_kinds = exts.is_on("PolyKinds");
+        for dd in local_datas {
+            let name = dd.name.clone();
+            let key = format!("{module}.{name}");
+            let mut visible_roles = self.checker.resolved_tycon_roles(&key, dd.tyvars.len());
+            if let Some(annot) = local_annots.get(&name) {
+                for (i, &r) in annot.iter().enumerate() {
+                    if r != Role::Infer {
+                        if let Some(slot) = visible_roles.get_mut(i) {
+                            *slot = r;
+                        }
+                    }
+                }
+            }
+            let n_kind = match self.checker.kinds.tycons.get(&key) {
+                Some(k) => crate::tc::kinds::count_gens(k),
+                None => local_invisible_kind_count(dd, local_kind_sigs.contains(&name), poly_kinds),
+            };
+            let mut roles = vec![Role::Nominal; n_kind];
+            roles.extend(visible_roles);
+            out.push((module.to_string(), name, roles));
+        }
+        for (m, dd) in imported {
+            let key = format!("{m}.{}", dd.name);
+            let n_kind = self
+                .checker
+                .kinds
+                .tycons
+                .get(&key)
+                .map_or(0, crate::tc::kinds::count_gens);
+            let mut roles = vec![Role::Nominal; n_kind];
+            roles.extend(self.checker.resolved_tycon_roles(&key, dd.tyvars.len()));
+            out.push((m.clone(), dd.name.clone(), roles));
+        }
+        out
+    }
+
     /// The expression splices of a module. Those after a declaration splice may refer to the
     /// declarations of the groups before it (the first `groups_end`): they are compiled with
     /// those, under the module's own name.
@@ -3447,6 +3827,7 @@ impl Driver {
         groups_end: usize,
         mut recorded: Option<&mut Option<Vec<(char, String)>>>,
         replay: Option<&mut VecDeque<(char, String)>>,
+        q_state: &mut Option<crate::th::QVal>,
     ) -> Result<(), String> {
         let allow_th = exts.is_on("TemplateHaskell");
         if !(allow_th || exts.is_on("QuasiQuotes")) || !crate::th::has_splices(m, allow_th) {
@@ -3516,14 +3897,20 @@ impl Driver {
         let mut classes = self.quoted_classes(&bodies, &m.imports, &m.name, &earlier, &bind_names);
         classes.extend(reached);
         let table = crate::th::reify_table(&earlier, &m.name, &imported, classes, first);
-        let setup = crate::th::splice_setup(&exts.names(), &self.splice_fixities(&earlier, &m.name, &imported), &lookup_data, first);
+        let setup = crate::th::splice_setup(
+            &exts.names(),
+            &self.splice_fixities(&earlier, &m.name, &imported),
+            &self.splice_roles(&earlier, &m.name, &imported, exts),
+            &lookup_data,
+            first,
+        );
         let mut smod = crate::th::splice_module(m, &splices, &name, table, setup, &path.display().to_string());
         let earlier_len = earlier.len();
         smod.decls.splice(0..0, earlier);
         // Splices and quasi-quotations inside a splice's body run first, as in GHC (path's
         // `$(TH.lift ([OsPath.pstr|.|] <> ..))`).
         if crate::th::has_splices(&smod, allow_th) {
-            self.expand_expr_splices(&mut smod, exts, path, earlier_len, None, None)?;
+            self.expand_expr_splices(&mut smod, exts, path, earlier_len, None, None, q_state)?;
         }
         let user_module = self.checker.user_module;
         let mark = self.binds.len();
@@ -3536,22 +3923,25 @@ impl Driver {
             &m.decls[groups_end..],
             exts,
         );
-        let results = (|| -> Result<(Vec<crate::th::SpliceResult>, Vec<Decl>, Option<Vec<String>>), String> {
+        let q_in = q_state.clone();
+        let results = (|| -> Result<(Vec<crate::th::SpliceResult>, Vec<Decl>, Option<Vec<String>>, Option<crate::th::QVal>), String> {
             let mut sex = exts.clone();
             sex.safe_mode = crate::syntax::extensions::SafeMode::None;
             let prev_host_scope = self.host_quote_scope.replace(host_scope);
             let compiled = self.compile_module(smod, sex, path, None, None);
             self.host_quote_scope = prev_host_scope;
             compiled?;
-            let pre = if own { self.reify_values(&m.name, exts, path, first)? } else { None };
+            let pre = self.reify_values(&m.name, own, &bodies, &m.imports, &bind_names, exts, path, first)?;
             if timing {
                 eprintln!("splices compiled: {:?}", t0.elapsed());
             }
             let pre_io = pre.as_ref().map(|p| format!("{p}IO"));
-            match crate::th::run_splices(&self.binds, &|b| self.program_c_code(b, &[]), &name, kinds.clone(), locs.clone(), pre) {
+            match crate::th::run_splices(&self.binds, &|b| self.program_c_code(b, &[]), &name, kinds.clone(), locs.clone(), pre, q_in.clone()) {
                 // Too costly for the interpreter: the splices run as a native program.
                 Err(e) if e == crate::th::SPLICE_BUDGET => {
-                    self.native_splices(&name, splices.len(), pre_io).and_then(|out| crate::th::native_results(&out, &kinds, locs))
+                    self.native_splices(&name, splices.len(), pre_io)
+                        .and_then(|out| crate::th::native_results(&out, &kinds, locs))
+                        .map(|(rs, ds, recs)| (rs, ds, recs, q_in))
                 }
                 r => r,
             }
@@ -3568,7 +3958,8 @@ impl Driver {
         } else {
             self.remove_iface(&m.name);
         }
-        let (results, added_top_decls, recs) = results?;
+        let (results, added_top_decls, recs, next_q) = results?;
+        *q_state = next_q;
         if let Some(slot) = recorded.as_deref_mut() {
             if let Some(list) = slot {
                 if let Some(lines) = recs {
@@ -3637,8 +4028,10 @@ impl Driver {
         self.checker.flexible_instances = exts.is_on("FlexibleInstances");
         self.checker.type_synonym_instances = exts.is_on("TypeSynonymInstances");
         self.checker.liberal_type_synonyms = exts.is_on("LiberalTypeSynonyms");
+        self.checker.undecidable_instances = exts.is_on("UndecidableInstances");
         self.checker.undecidable_superclasses = exts.is_on("UndecidableSuperClasses");
         self.checker.extended_default_rules = exts.is_on("ExtendedDefaultRules");
+        self.checker.unlifted_ffi_types = exts.is_on("UnliftedFFITypes");
         self.checker.overloaded_lists = exts.is_on("OverloadedLists");
         self.checker.monomorphism_restriction = exts.is_on("MonomorphismRestriction");
         self.checker.mono_local_binds = exts.is_on("MonoLocalBinds");
@@ -3652,6 +4045,7 @@ impl Driver {
         self.checker.poly_kinds = exts.is_on("PolyKinds");
         self.checker.cusks = exts.is_on("CUSKs");
         self.checker.linear_types = exts.is_on("LinearTypes");
+        self.checker.allow_ambiguous_types = exts.is_on("AllowAmbiguousTypes");
         self.checker.warning_options = exts.warnings.clone();
         self.checker.suppress_pat_warnings = source.is_none();
         self.checker.th_splice_locs = if source.is_some() {
@@ -3662,6 +4056,12 @@ impl Driver {
         self.checker.safe_mode = exts.safe_mode;
         self.checker.overlapping_instances =
             exts.is_on("OverlappingInstances") || exts.is_on("IncoherentInstances");
+        self.checker.incoherent_instances = exts.is_on("IncoherentInstances");
+        self.checker.postfix_operators = exts.is_on("PostfixOperators");
+        self.checker.derive_lift = exts.is_on("DeriveLift");
+        self.checker.empty_data_deriving = exts.is_on("EmptyDataDeriving");
+        self.checker.unlifted_newtypes = exts.is_on("UnliftedNewtypes");
+        self.checker.ghc_foreign_import_prim = exts.is_on("GHCForeignImportPrim");
         // The renamer also adds the implicit Prelude import. Keep only the
         // broad imports that appear in the source for the import-list warning.
         let broad_imports: Vec<_> = if source.is_some()

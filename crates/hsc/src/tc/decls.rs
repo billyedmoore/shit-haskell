@@ -399,6 +399,221 @@ impl Checker {
         Ok(())
     }
 
+    /// Checks GHC's functional dependency coverage condition (`[GHC-21572]`):
+    /// without `UndecidableInstances`, every type variable free in the `to` arguments of a
+    /// fundep `from -> to` must appear in the `from` arguments; with `UndecidableInstances`,
+    /// variables determined transitively through equalities and fundeps in the instance context
+    /// satisfy the liberal coverage condition.
+    fn check_fundep_coverage(
+        &self,
+        class: &str,
+        head: &[Ty],
+        ctx: &[Pred],
+        ast_args: &[&Type],
+        binders: &[crate::syntax::ast::TyVarBind],
+        tvs: &[String],
+    ) -> TR<()> {
+        let Some(info) = self.env.classes.get(class) else {
+            return Ok(());
+        };
+        if info.fundeps.is_empty() {
+            return Ok(());
+        }
+        fn collect_gens(t: &Ty, out: &mut std::collections::HashSet<u32>) {
+            match t {
+                Ty::Gen(v) => {
+                    out.insert(*v);
+                }
+                Ty::App(f, a) => {
+                    collect_gens(f, out);
+                    collect_gens(a, out);
+                }
+                Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
+                    for p in ps {
+                        for a in &p.args {
+                            collect_gens(a, out);
+                        }
+                    }
+                    collect_gens(b, out);
+                }
+                Ty::ForallVis(_, b) => collect_gens(b, out),
+                _ => {}
+            }
+        }
+        fn collect_ast_tvs(t: &Type, tvs: &[String], out: &mut std::collections::HashSet<u32>) {
+            use crate::syntax::ast::TypeOpItem;
+            match t {
+                Type::Var(v, _) => {
+                    if let Some(idx) = tvs.iter().position(|n| n == v) {
+                        out.insert(idx as u32);
+                    }
+                }
+                Type::App(a, b) | Type::Fun(a, b) | Type::Sig(a, b) => {
+                    collect_ast_tvs(a, tvs, out);
+                    collect_ast_tvs(b, tvs, out);
+                }
+                Type::MultFun(a, m, b) => {
+                    collect_ast_tvs(a, tvs, out);
+                    collect_ast_tvs(m, tvs, out);
+                    collect_ast_tvs(b, tvs, out);
+                }
+                Type::List(inner, _) => collect_ast_tvs(inner, tvs, out),
+                Type::Tuple(ts, _) => {
+                    for x in ts {
+                        collect_ast_tvs(x, tvs, out);
+                    }
+                }
+                Type::Forall { binders, body, .. } => {
+                    for b in binders {
+                        if let Some(k) = &b.kind {
+                            collect_ast_tvs(k, tvs, out);
+                        }
+                    }
+                    collect_ast_tvs(body, tvs, out);
+                }
+                Type::Qual(ps, body) => {
+                    for p in ps {
+                        collect_ast_tvs(p, tvs, out);
+                    }
+                    collect_ast_tvs(body, tvs, out);
+                }
+                Type::OpChain(items, _) => {
+                    for item in items {
+                        if let TypeOpItem::Operand(x) = item {
+                            collect_ast_tvs(x, tvs, out);
+                        }
+                    }
+                }
+                Type::Con(..) | Type::Lit(..) | Type::Wild(_) | Type::Splice(..) => {}
+            }
+        }
+        fn is_eq_class(c: &str) -> bool {
+            super::solve::is_eq_class(c)
+                || matches!(
+                    c,
+                    "~" | "~~"
+                        | "GHC.Types.~"
+                        | "GHC.Types.~~"
+                        | "Data.Type.Equality.~"
+                        | "GHC.Internal.Data.Type.Equality.~"
+                        | "GHC.Prim.~#"
+                        | "GHC.Types.Coercible"
+                        | "Data.Coerce.Coercible"
+                        | "GHC.Internal.Data.Coerce.Coercible"
+                )
+        }
+        for (from, to) in &info.fundeps {
+            if from.iter().any(|&i| i >= head.len()) || to.iter().any(|&j| j >= head.len()) {
+                continue;
+            }
+            let mut lhs_vars = std::collections::HashSet::new();
+            for &i in from {
+                collect_gens(&head[i], &mut lhs_vars);
+                if let Some(ast_arg) = ast_args.get(i) {
+                    collect_ast_tvs(ast_arg, tvs, &mut lhs_vars);
+                }
+            }
+            // Close lhs_vars under explicit kind annotations on instance `forall` binders
+            // (a type variable `a :: k` occurring in `from` also determines its kind variable `k`).
+            loop {
+                let before = lhs_vars.len();
+                for b in binders {
+                    if let Some(k) = &b.kind {
+                        if let Some(idx) = tvs.iter().position(|n| n == &b.name) {
+                            if lhs_vars.contains(&(idx as u32)) {
+                                collect_ast_tvs(k, tvs, &mut lhs_vars);
+                            }
+                        }
+                    }
+                }
+                if lhs_vars.len() == before {
+                    break;
+                }
+            }
+            let mut rhs_vars = std::collections::HashSet::new();
+            for &j in to {
+                collect_gens(&head[j], &mut rhs_vars);
+            }
+            if rhs_vars.is_subset(&lhs_vars) {
+                continue;
+            }
+            if !self.undecidable_instances {
+                let pred = Pred { class: class.into(), args: head.to_vec() };
+                return self.err(format!(
+                    "Illegal instance declaration for ‘{}’:\n  The coverage condition fails in class ‘{}’\n  (Use UndecidableInstances to permit liberal coverage)",
+                    self.show_pred(&pred),
+                    super::types::unqualify(class),
+                ));
+            }
+            // Liberal coverage: close `known` under superclasses, equalities, and context fundeps.
+            let mut all_ctx: Vec<Pred> = ctx.to_vec();
+            let mut cursor = 0;
+            while cursor < all_ctx.len() && all_ctx.len() < 128 {
+                let p = all_ctx[cursor].clone();
+                cursor += 1;
+                if let Some(ci) = self.env.classes.get(&p.class) {
+                    if p.args.len() >= ci.nparams as usize {
+                        for sup in &ci.supers {
+                            let inst_sup = Pred {
+                                class: sup.class.clone(),
+                                args: sup.args.iter().map(|a| super::types::subst_gen(a, &p.args)).collect(),
+                            };
+                            if !all_ctx.contains(&inst_sup) {
+                                all_ctx.push(inst_sup);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut known = lhs_vars;
+            loop {
+                let before = known.len();
+                for p in &all_ctx {
+                    if is_eq_class(&p.class) && p.args.len() >= 2 {
+                        let mut v1 = std::collections::HashSet::new();
+                        let mut v2 = std::collections::HashSet::new();
+                        collect_gens(&p.args[p.args.len() - 2], &mut v1);
+                        collect_gens(&p.args[p.args.len() - 1], &mut v2);
+                        if v1.is_subset(&known) {
+                            known.extend(v2.iter().copied());
+                        }
+                        if v2.is_subset(&known) {
+                            known.extend(v1.iter().copied());
+                        }
+                    }
+                    if let Some(ci) = self.env.classes.get(&p.class) {
+                        for (pf, pt) in &ci.fundeps {
+                            if pf.iter().any(|&i| i >= p.args.len()) || pt.iter().any(|&j| j >= p.args.len()) {
+                                continue;
+                            }
+                            let mut pf_vars = std::collections::HashSet::new();
+                            for &i in pf {
+                                collect_gens(&p.args[i], &mut pf_vars);
+                            }
+                            if pf_vars.is_subset(&known) {
+                                for &j in pt {
+                                    collect_gens(&p.args[j], &mut known);
+                                }
+                            }
+                        }
+                    }
+                }
+                if known.len() == before {
+                    break;
+                }
+            }
+            if !rhs_vars.is_subset(&known) {
+                let pred = Pred { class: class.into(), args: head.to_vec() };
+                return self.err(format!(
+                    "Illegal instance declaration for ‘{}’:\n  The liberal coverage condition fails in class ‘{}’",
+                    self.show_pred(&pred),
+                    super::types::unqualify(class),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn fresh_derived_dict(&mut self, strategy: &str, class: &str, tycon: &str) -> String {
         loop {
             let counter = self.dict_counter;
@@ -507,6 +722,7 @@ impl Checker {
     pub(crate) fn check_module_with_main(&mut self, m: &Module, main: Option<(&str, &str, Loc)>) -> Result<Vec<TopBind>, TcErrors> {
         self.module = m.name.clone();
         self.coercions.clear();
+        self.lifted_checks.clear();
         // Equalities a previous module left stuck are of no use to this one.
         self.deferred_eqs.clear();
         self.closed_locals.clear();
@@ -522,11 +738,23 @@ impl Checker {
         self.metas.clear_poisoned();
         self.out.clear();
         self.inferred_unsafe = false;
+        self.visible_cons = m.visible_cons.clone();
         let decls = &m.decls;
 
         // 0. Check synonym cycles, register families and synonyms so kind checking can expand
         // type synonyms in kind annotations (`Type`, `LiftedRep`, `Nat`, `UnliftedType`, ...).
         check_type_synonym_cycles(&m.name, decls).map_err(TcErrors::from)?;
+
+        // Register COMPLETE pragmas so patcheck sees them both locally and across modules.
+        for d in decls {
+            if let Decl::Complete { cons, tycon, .. } = d {
+                let members: Vec<String> = cons.iter().map(|(q, _)| global_tycon_name(q)).collect();
+                let tc = tycon.as_ref().map(|(q, _)| global_tycon_name(q));
+                if !self.env.complete_sets.iter().any(|(m, t)| *m == members && *t == tc) {
+                    self.env.complete_sets.push((members, tc));
+                }
+            }
+        }
 
         // Type families: declared first, so that equations and uses can refer to them.
         let mut family_decls: Vec<(&Decl, Option<&ClassDecl>)> = Vec::new();
@@ -631,7 +859,7 @@ impl Checker {
                     Some(m) => format!("{m}.{}", name.name),
                     None => format!("{}.{}", self.module, name.name),
                 };
-                self.tycon_roles.insert(key, roles.clone());
+                self.env.tycon_roles.insert(key, roles.clone());
             }
         }
 
@@ -762,6 +990,38 @@ impl Checker {
                 self.record_error(e);
             }
         }
+        if !self.allow_ambiguous_types && self.user_module && !self.boot {
+            for cd in &class_decls {
+                for d in &cd.decls {
+                    if let Decl::Sig { names, ty, loc } = d {
+                        if super::bind::type_has_wildcard(ty) {
+                            continue;
+                        }
+                        for name in names {
+                            let mkey = format!("{}.{name}", self.module);
+                            if let Some(scheme) = self.env.values.get(&mkey).cloned() {
+                                if let Err(e) = self.check_signature_ambiguity(&scheme, ty, *loc) {
+                                    self.record_error(e);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Validate `type role` annotations against inferred roles: annotations may strengthen
+        // (Phantom -> Representational -> Nominal) but never weaken an inferred role.
+        for d in decls {
+            if let Decl::RoleAnnotation { name, roles, loc } = d {
+                let key = match &name.qual {
+                    Some(m) => format!("{m}.{}", name.name),
+                    None => format!("{}.{}", self.module, name.name),
+                };
+                if let Err(e) = self.check_role_annotation(&key, &name.name, roles, *loc) {
+                    self.record_error(e);
+                }
+            }
+        }
         // Newtype deriving and standalone deriving, once this module's classes are known.
         let mut instance_locs = HashMap::new();
         let mut pending_newtypes = Vec::new();
@@ -860,6 +1120,12 @@ impl Checker {
         if let Some(Decl::Default { types, loc }) = decls.iter().find(|d| matches!(d, Decl::Default { .. })) {
             if let Err(e) = self.check_default_types(types, *loc) {
                 self.record_error(e);
+            }
+        }
+        // 5b. Required constraints from pattern synonym signatures (`pattern P :: req => ... -> res`).
+        for d in decls {
+            if let Decl::PatSynSig { names, ty, loc } = d {
+                self.register_patsyn_req(names, ty, *loc);
             }
         }
         // 6. Top-level values.
@@ -1048,6 +1314,8 @@ impl Checker {
             Err(e) => self.record_error(e),
         }
 
+        self.check_lifted_instantiations();
+
         if !self.errors.is_empty() {
             self.out.clear();
             return Err(TcErrors(self.take_errors()));
@@ -1175,6 +1443,29 @@ impl Checker {
                     ),
                 });
             }
+            if dd.newtype && !self.unlifted_newtypes {
+                if let Some(ft) = field_tys.first() {
+                    let norm_ft = self.normalize(ft);
+                    let (fhead, _) = norm_ft.split_apps();
+                    let is_unlifted = matches!(
+                        fhead,
+                        Ty::Con(n) if Self::is_ffi_unlifted_scalar(n)
+                            || Self::is_ffi_unlifted_arg_only(n)
+                            || n.starts_with("Builtin.(#")
+                            || n.ends_with('#')
+                    );
+                    if is_unlifted {
+                        return Err(TcError {
+                            loc: dd.loc,
+                            msg: format!(
+                                "Newtype ‘{}’ wraps an unlifted type ‘{}’; enable UnliftedNewtypes",
+                                dd.name,
+                                self.show(&norm_ft)
+                            ),
+                        });
+                    }
+                }
+            }
             if !has_non_one_mult {
                 field_mults.clear();
             }
@@ -1250,6 +1541,7 @@ impl Checker {
                 visible,
                 preds,
                 ty: Ty::funs(field_tys.clone(), res),
+                lifted_vars: Vec::new(),
             };
             per_con.push((name, occs, field_tys, scheme, field_mults));
             let _ = tag;
@@ -1320,6 +1612,7 @@ impl Checker {
                         visible: (0..cscheme.nvars).collect(),
                         preds: Vec::new(),
                         ty: Ty::fun(res.clone(), field_ty),
+                        lifted_vars: Vec::new(),
                     }
                 } else {
                     Scheme {
@@ -1328,6 +1621,7 @@ impl Checker {
                         visible: (0..n).collect(),
                         preds: Vec::new(),
                         ty: Ty::fun(result_head.clone(), field_ty),
+                        lifted_vars: Vec::new(),
                     }
                 };
                 self.env.values.insert(sel.clone(), scheme);
@@ -1463,6 +1757,7 @@ impl Checker {
                             names: mtvs,
                             preds,
                             ty: mty,
+                            lifted_vars: Vec::new(),
                         },
                     ));
                 }
@@ -1554,6 +1849,16 @@ impl Checker {
                 self.loc = *loc;
                 self.check_signature_scope(ty, &class_scope)?;
                 for name in names {
+                    let mkey = format!("{}.{name}", self.module);
+                    let Some((_, method_scheme)) = methods.iter().find(|(k, _)| *k == mkey) else {
+                        return Err(TcError {
+                            loc: *loc,
+                            msg: format!(
+                                "The default type signature for ‘{name}’ lacks an accompanying binding in class ‘{}’",
+                                cd.name
+                            ),
+                        });
+                    };
                     let mut mtvs = class_vars.clone();
                     let kind_start = mtvs.len();
                     mtvs.extend(class_kind_vars.iter().cloned());
@@ -1568,16 +1873,16 @@ impl Checker {
                             .into_iter()
                             .filter(|&i| i as usize >= fixed_count),
                     );
-                    default_schemes.insert(
-                        format!("{}.{name}", self.module),
-                        Scheme {
-                            nvars: mtvs.len() as u32,
-                            visible,
-                            names: mtvs,
-                            preds,
-                            ty: mty,
-                        },
-                    );
+                    let def_scheme = Scheme {
+                        nvars: mtvs.len() as u32,
+                        visible,
+                        names: mtvs,
+                        preds,
+                        ty: mty,
+                        lifted_vars: Vec::new(),
+                    };
+                    self.check_default_sig_matches(name, fixed_count as u32, method_scheme, &def_scheme, *loc)?;
+                    default_schemes.insert(mkey, def_scheme);
                 }
             }
         }
@@ -1593,6 +1898,78 @@ impl Checker {
             minimal,
         };
         self.add_class_info(info);
+        Ok(())
+    }
+
+    /// Checks that a `default` signature's body type matches the class method's body type
+    /// (modulo alpha-equivalence of method-local quantified variables and type family reduction),
+    /// while permitting a different (typically stronger) context on the default signature.
+    fn check_default_sig_matches(
+        &mut self,
+        method_name: &str,
+        fixed_count: u32,
+        method: &Scheme,
+        default: &Scheme,
+        loc: Loc,
+    ) -> TR<()> {
+        let cp = self.metas.checkpoint();
+        let class_skols: Vec<Ty> = (0..fixed_count)
+            .map(|i| {
+                let n = method.names.get(i as usize).map(String::as_str).unwrap_or("a");
+                self.metas.fresh_skolem(n)
+            })
+            .collect();
+        let check_dir = |tc: &mut Self, poly: &Scheme, target: &Scheme| -> bool {
+            let sub_cp = tc.metas.checkpoint();
+            let mut poly_args = class_skols.clone();
+            for i in fixed_count..poly.nvars {
+                let n = poly.names.get(i as usize).map(String::as_str).unwrap_or("t");
+                poly_args.push(tc.metas.fresh_named(tc.level, n));
+            }
+            let mut target_args = class_skols.clone();
+            for i in fixed_count..target.nvars {
+                let n = target.names.get(i as usize).map(String::as_str).unwrap_or("t");
+                target_args.push(tc.metas.fresh_skolem(n));
+            }
+            let peel = |tc: &mut Self, mut t: Ty, as_skol: bool| -> Ty {
+                loop {
+                    t = tc.normalize(&t);
+                    match t {
+                        Ty::Forall(ids, _, body) => {
+                            let vars: Vec<Ty> = if as_skol {
+                                tc.metas.skolemise_bound(&ids)
+                            } else {
+                                tc.metas.instantiate_bound(&ids, tc.level)
+                            };
+                            t = super::types::subst_bound(&body, &ids, &vars);
+                        }
+                        Ty::Qual(_, body) => {
+                            t = (*body).clone();
+                        }
+                        _ => return t,
+                    }
+                }
+            };
+            let p_ty = subst_gen(&poly.ty, &poly_args);
+            let t_ty = subst_gen(&target.ty, &target_args);
+            let p_norm = peel(tc, p_ty, false);
+            let t_norm = peel(tc, t_ty, true);
+            let ok = tc.metas.unify(&p_norm, &t_norm).is_ok();
+            tc.metas.rollback(sub_cp);
+            ok
+        };
+        let ok = check_dir(self, method, default) && check_dir(self, default, method);
+        self.metas.rollback(cp);
+        if !ok {
+            return Err(TcError {
+                loc,
+                msg: format!(
+                    "The default type signature for ‘{method_name}’ does not match the method's type\n  Method type:  {}\n  Default type: {}",
+                    self.show(&method.ty),
+                    self.show(&default.ty),
+                ),
+            });
+        }
         Ok(())
     }
 
@@ -1786,6 +2163,216 @@ impl Checker {
         'i'
     }
 
+    /// Follows type synonyms and `newtype` wrappers (never regular `data` types) to expose the
+    /// underlying representation type for FFI type validation.
+    fn ffi_unwrap_newtypes(&self, ty: &Ty) -> Ty {
+        let mut t = ty.clone();
+        for _ in 0..16 {
+            t = self.normalize(&t);
+            let (head, raw_args) = t.split_apps();
+            let Ty::Con(name) = head.clone() else { return t };
+            if Self::is_ffi_io(&name) {
+                return t;
+            }
+            let app_args: Vec<Ty> = raw_args.into_iter().cloned().collect();
+            let Some(info) = self.env.tycons.get(&name) else { return t };
+            if info.cons.len() != 1 {
+                return t;
+            }
+            let Some(dc) = self.env.datacons.get(&info.cons[0]) else { return t };
+            if !dc.newtype || dc.arity != 1 || dc.scheme.nvars as usize != app_args.len() {
+                return t;
+            }
+            let Some((field, _)) = dc.scheme.ty.as_fun() else { return t };
+            t = if dc.scheme.nvars == 0 {
+                field.clone()
+            } else {
+                super::types::subst_gen(field, &app_args)
+            };
+        }
+        t
+    }
+
+    fn is_ffi_boxed_basic(name: &str) -> bool {
+        matches!(
+            name,
+            "GHC.Types.Char"
+                | "GHC.Types.Int"
+                | "GHC.Types.Word"
+                | "GHC.Types.Float"
+                | "GHC.Types.Double"
+                | "GHC.Types.Bool"
+                | "GHC.Internal.Int.Int8"
+                | "GHC.Internal.Int.Int16"
+                | "GHC.Internal.Int.Int32"
+                | "GHC.Internal.Int.Int64"
+                | "GHC.Int.Int8"
+                | "GHC.Int.Int16"
+                | "GHC.Int.Int32"
+                | "GHC.Int.Int64"
+                | "GHC.Internal.Word.Word8"
+                | "GHC.Internal.Word.Word16"
+                | "GHC.Internal.Word.Word32"
+                | "GHC.Internal.Word.Word64"
+                | "GHC.Word.Word8"
+                | "GHC.Word.Word16"
+                | "GHC.Word.Word32"
+                | "GHC.Word.Word64"
+                | "GHC.Internal.Ptr.Ptr"
+                | "GHC.Internal.Ptr.FunPtr"
+                | "GHC.Ptr.Ptr"
+                | "GHC.Ptr.FunPtr"
+                | "GHC.Internal.Stable.StablePtr"
+                | "GHC.Stable.StablePtr"
+                | "Base.Int"
+                | "Base.Char"
+                | "Base.Double"
+                | "Base.Float"
+                | "Base.Bool"
+        )
+    }
+
+    fn is_ffi_unlifted_scalar(name: &str) -> bool {
+        matches!(
+            name,
+            "GHC.Prim.Char#"
+                | "GHC.Prim.Int#"
+                | "GHC.Prim.Word#"
+                | "GHC.Prim.Int8#"
+                | "GHC.Prim.Int16#"
+                | "GHC.Prim.Int32#"
+                | "GHC.Prim.Int64#"
+                | "GHC.Prim.Word8#"
+                | "GHC.Prim.Word16#"
+                | "GHC.Prim.Word32#"
+                | "GHC.Prim.Word64#"
+                | "GHC.Prim.Float#"
+                | "GHC.Prim.Double#"
+                | "GHC.Prim.Addr#"
+                | "GHC.Prim.StablePtr#"
+        )
+    }
+
+    fn is_ffi_unlifted_arg_only(name: &str) -> bool {
+        matches!(
+            name,
+            "GHC.Prim.ByteArray#"
+                | "GHC.Prim.MutableByteArray#"
+                | "GHC.Prim.Array#"
+                | "GHC.Prim.MutableArray#"
+                | "GHC.Prim.SmallArray#"
+                | "GHC.Prim.SmallMutableArray#"
+                | "GHC.Prim.ArrayArray#"
+                | "GHC.Prim.MutableArrayArray#"
+                | "GHC.Prim.MutVar#"
+                | "GHC.Prim.MVar#"
+                | "GHC.Prim.IOPort#"
+                | "GHC.Prim.TVar#"
+                | "GHC.Prim.ThreadId#"
+                | "GHC.Prim.Weak#"
+                | "GHC.Prim.StableName#"
+                | "GHC.Prim.State#"
+        )
+    }
+
+    fn is_ffi_unit(name: &str) -> bool {
+        matches!(name, "Builtin.()" | "GHC.Tuple.()" | "GHC.Tuple.Prim.()")
+    }
+
+    fn is_ffi_io(name: &str) -> bool {
+        matches!(name, "GHC.Types.IO" | "GHC.Internal.Types.IO")
+    }
+
+    fn is_ffi_ptr(name: &str) -> bool {
+        matches!(name, "GHC.Internal.Ptr.Ptr" | "GHC.Ptr.Ptr")
+    }
+
+    fn is_ffi_funptr(name: &str) -> bool {
+        matches!(name, "GHC.Internal.Ptr.FunPtr" | "GHC.Ptr.FunPtr")
+    }
+
+    fn check_ffi_arg(&self, ty: &Ty, allow_unlifted_heap: bool) -> TR<()> {
+        let t = self.ffi_unwrap_newtypes(ty);
+        let (head, _) = t.split_apps();
+        if let Ty::Con(name) = head {
+            if Self::is_ffi_boxed_basic(name) {
+                return Ok(());
+            }
+            if Self::is_ffi_unlifted_scalar(name) || (allow_unlifted_heap && Self::is_ffi_unlifted_arg_only(name)) {
+                if self.unlifted_ffi_types {
+                    return Ok(());
+                }
+                return self.err(format!(
+                    "Unacceptable argument type in foreign declaration:\n  ‘{}’ cannot be marshalled in a foreign call without UnliftedFFITypes",
+                    super::types::unqualify(name)
+                ));
+            }
+            return self.err(format!(
+                "Unacceptable argument type in foreign declaration:\n  ‘{}’ cannot be marshalled in a foreign call",
+                super::types::unqualify(name)
+            ));
+        }
+        self.err("Unacceptable argument type in foreign declaration")
+    }
+
+    fn check_ffi_result_val(&self, ty: &Ty) -> TR<()> {
+        let t = self.ffi_unwrap_newtypes(ty);
+        let (head, _) = t.split_apps();
+        if let Ty::Con(name) = head {
+            if Self::is_ffi_unit(name) || Self::is_ffi_boxed_basic(name) {
+                return Ok(());
+            }
+            if Self::is_ffi_unlifted_scalar(name) {
+                if self.unlifted_ffi_types {
+                    return Ok(());
+                }
+                return self.err(format!(
+                    "Unacceptable result type in foreign declaration:\n  ‘{}’ cannot be marshalled in a foreign call without UnliftedFFITypes",
+                    super::types::unqualify(name)
+                ));
+            }
+            return self.err(format!(
+                "Unacceptable result type in foreign declaration:\n  ‘{}’ cannot be marshalled in a foreign call",
+                super::types::unqualify(name)
+            ));
+        }
+        self.err("Unacceptable result type in foreign declaration")
+    }
+
+    fn check_ffi_result(&self, ty: &Ty) -> TR<()> {
+        let t = self.ffi_unwrap_newtypes(ty);
+        let (head, args) = t.split_apps();
+        if let Ty::Con(name) = head {
+            if Self::is_ffi_io(name) && args.len() == 1 {
+                return self.check_ffi_result_val(args[0]);
+            }
+            if name.starts_with("Builtin.(#") && self.unlifted_ffi_types {
+                return Ok(());
+            }
+        }
+        self.check_ffi_result_val(&t)
+    }
+
+    fn check_ffi_fun_type(&self, ty: &Ty, allow_unlifted_heap: bool) -> TR<()> {
+        let mut cur = self.ffi_unwrap_newtypes(ty);
+        while let Some((a, r)) = cur.as_fun() {
+            self.check_ffi_arg(a, allow_unlifted_heap)?;
+            cur = self.ffi_unwrap_newtypes(r);
+        }
+        self.check_ffi_result(&cur)
+    }
+
+    fn ffi_types_equiv(&self, a: &Ty, b: &Ty) -> bool {
+        let a = self.ffi_unwrap_newtypes(a);
+        let b = self.ffi_unwrap_newtypes(b);
+        match (&a, &b) {
+            (Ty::Con(x), Ty::Con(y)) => x == y,
+            (Ty::Gen(x), Ty::Gen(y)) => x == y,
+            (Ty::App(f1, a1), Ty::App(f2, a2)) => self.ffi_types_equiv(f1, f2) && self.ffi_types_equiv(a1, a2),
+            _ => a == b,
+        }
+    }
+
     /// `foreign export ccall "sym" f :: T`: the binding `M.$fexport:<args>><result>:<sym>` (see
     /// `crate::core::foreign_export`) takes the C arguments as the runtime gives a C call's raw
     /// results (boxed here like a foreign import's result) and applies `f` to them, and the state
@@ -1793,6 +2380,9 @@ impl Checker {
     fn foreign_export(&mut self, key: &str, entity: Option<&str>, ty: &Type) -> TR<()> {
         let loc = self.loc;
         let scheme = self.sig_scheme(ty, &[])?;
+        if !scheme.preds.is_empty() {
+            return self.err("Unacceptable type in foreign export: constraints are not allowed");
+        }
         let Some(var_scheme) = self.lookup_var(key) else {
             return self.err(format!("The foreign export names ‘{}’, which is not defined", super::types::unqualify(key)));
         };
@@ -1803,6 +2393,7 @@ impl Checker {
             err.msg.push_str(&format!("\nWhen checking the foreign export of ‘{}’", super::types::unqualify(key)));
             err
         })?;
+        self.check_ffi_fun_type(&declared, false)?;
         let mut arg_tys = Vec::new();
         let mut result = declared.clone();
         while let Some((a, r)) = result.as_fun() {
@@ -1931,9 +2522,96 @@ impl Checker {
                 | crate::syntax::extensions::SafeMode::Unsafe => {}
             }
         }
+        let is_dynamic = entity.is_some_and(|e| {
+            e.split_whitespace().filter(|w| !w.starts_with('%')).eq(["dynamic"])
+        });
+        if !is_prim {
+            self.loc = ty.loc();
+            if !scheme.preds.is_empty() {
+                return self.err("Unacceptable type in foreign declaration: constraints are not allowed");
+            }
+            if prim.starts_with('&') {
+                let unwrapped = self.ffi_unwrap_newtypes(&body);
+                let ok = unwrapped.as_fun().is_none()
+                    && matches!(unwrapped.split_apps().0, Ty::Con(c) if Self::is_ffi_ptr(c) || Self::is_ffi_funptr(c) || (self.unlifted_ffi_types && c == "GHC.Prim.Addr#"));
+                if !ok {
+                    return self.err("Unacceptable type in foreign declaration: address import must have type Ptr a or FunPtr a");
+                }
+            } else if is_wrapper {
+                let unwrapped = self.ffi_unwrap_newtypes(&body);
+                let Some((cb_ty, res_ty)) = unwrapped.as_fun() else {
+                    return self.err("Unacceptable type in foreign declaration: wrapper import must have type (ft -> IO (FunPtr ft))");
+                };
+                let res_u = self.ffi_unwrap_newtypes(res_ty);
+                let (res_head, res_args) = res_u.split_apps();
+                let Some(inner) = (matches!(res_head, Ty::Con(c) if Self::is_ffi_io(c)) && res_args.len() == 1).then(|| res_args[0]) else {
+                    return self.err("Unacceptable type in foreign declaration: wrapper import must return IO (FunPtr ft)");
+                };
+                let inner_u = self.ffi_unwrap_newtypes(inner);
+                let (fp_head, fp_args) = inner_u.split_apps();
+                let Some(fp_ty) = (matches!(fp_head, Ty::Con(c) if Self::is_ffi_funptr(c)) && fp_args.len() == 1).then(|| fp_args[0]) else {
+                    return self.err("Unacceptable type in foreign declaration: wrapper import must return IO (FunPtr ft)");
+                };
+                if !self.ffi_types_equiv(cb_ty, fp_ty) {
+                    return self.err("Unacceptable type in foreign declaration: wrapper callback type does not match FunPtr target");
+                }
+                self.check_ffi_fun_type(cb_ty, false)?;
+            } else if is_dynamic {
+                let unwrapped = self.ffi_unwrap_newtypes(&body);
+                let Some((arg0, rest)) = unwrapped.as_fun() else {
+                    return self.err("Unacceptable type in foreign declaration: dynamic import must have type (FunPtr ft -> ft)");
+                };
+                let arg0_u = self.ffi_unwrap_newtypes(arg0);
+                let (fp_head, fp_args) = arg0_u.split_apps();
+                let Some(fp_ty) = (matches!(fp_head, Ty::Con(c) if Self::is_ffi_funptr(c)) && fp_args.len() == 1).then(|| fp_args[0]) else {
+                    return self.err("Unacceptable type in foreign declaration: dynamic import first argument must be a FunPtr");
+                };
+                if !self.ffi_types_equiv(fp_ty, rest) {
+                    return self.err("Unacceptable type in foreign declaration: dynamic import FunPtr target does not match result function type");
+                }
+                self.check_ffi_fun_type(fp_ty, false)?;
+            } else {
+                self.check_ffi_fun_type(&body, true)?;
+            }
+        } else if !self.module.starts_with("GHC.") && self.module != "Builtin" && self.module != "Base" {
+            self.loc = ty.loc();
+            if !self.ghc_foreign_import_prim {
+                return self.err("The ‘prim’ calling convention requires GHCForeignImportPrim");
+            }
+            if !scheme.preds.is_empty() {
+                return self.err("Unacceptable type in foreign declaration: constraints are not allowed");
+            }
+            let is_unlifted_prim_ty = |t: &Ty| -> bool {
+                let u = self.ffi_unwrap_newtypes(t);
+                let (head, _) = u.split_apps();
+                matches!(
+                    head,
+                    Ty::Con(n) if Self::is_ffi_unlifted_scalar(n)
+                        || Self::is_ffi_unlifted_arg_only(n)
+                        || n.starts_with("Builtin.(#")
+                        || n.ends_with('#')
+                )
+            };
+            let mut cur = self.ffi_unwrap_newtypes(&body);
+            while let Some((a, r)) = cur.as_fun() {
+                if !is_unlifted_prim_ty(a) {
+                    return self.err(format!(
+                        "Unacceptable argument type in foreign import prim:\n  ‘{}’ is not an unlifted type",
+                        self.show(a)
+                    ));
+                }
+                cur = self.ffi_unwrap_newtypes(r);
+            }
+            if !is_unlifted_prim_ty(&cur) {
+                return self.err(format!(
+                    "Unacceptable result type in foreign import prim:\n  ‘{}’ is not an unlifted type",
+                    self.show(&cur)
+                ));
+            }
+        }
         let total = arity + usize::from(io);
         let params: Vec<String> = (0..total).map(|_| self.fresh_name("fa")).collect();
-        let args: Vec<Core> = params.iter().map(|p| Core::Var(p.clone())).collect();
+        let mut args: Vec<Core> = params.iter().map(|p| Core::Var(p.clone())).collect();
         // The primitive answers with the raw machine value; a boxed result type (CInt, Word8,
         // ...) wraps it in its one-field constructor, inside the IO pair when there is one.
         let value_ty = if io {
@@ -1947,6 +2625,48 @@ impl Checker {
         // A C call carries its signature, for the runtimes' generic call (`crate::ccall`).
         let prim = if is_prim {
             prim
+        } else if is_wrapper {
+            let cb_ty = norm_body
+                .as_fun()
+                .map(|(cb, _)| self.normalize(cb))
+                .unwrap_or_else(|| Ty::con("Builtin.()"));
+            let mut cb_arg_tys = Vec::new();
+            let mut cb_cur = cb_ty;
+            while let Some((a, r)) = cb_cur.as_fun() {
+                cb_arg_tys.push(a.clone());
+                cb_cur = self.normalize(r);
+            }
+            let cb_io = matches!(cb_cur.split_apps().0, Ty::Con(c) if c == "GHC.Types.IO");
+            let cb_val_ty = if cb_io {
+                cb_cur.split_apps().1.first().map(|t| (*t).clone())
+            } else {
+                Some(cb_cur.clone())
+            };
+            let cb_args_sig: String = cb_arg_tys.iter().map(|a| self.ffi_class(a)).collect();
+            let cb_ret_sig = cb_val_ty.as_ref().map(|v| self.ffi_class(v)).unwrap_or('v');
+            if !args.is_empty() {
+                let cb_params: Vec<String> = (0..cb_arg_tys.len()).map(|_| self.fresh_name("wx")).collect();
+                let mut cb_call = args[0].clone();
+                for (p, a) in cb_params.iter().zip(&cb_arg_tys) {
+                    let arg = match self.ffi_result_kind(a) {
+                        Some(kind) => self.ffi_wrap(kind, Core::Var(p.clone())),
+                        None => Core::Var(p.clone()),
+                    };
+                    cb_call = Core::App(Box::new(cb_call), Box::new(arg));
+                }
+                let mut cb_lams = cb_params;
+                if cb_io {
+                    let s = self.fresh_name("ws");
+                    cb_call = Core::App(Box::new(cb_call), Box::new(Core::Var(s.clone())));
+                    cb_lams.push(s);
+                }
+                for p in cb_lams.iter().rev() {
+                    cb_call = Core::Lam(p.clone(), Box::new(cb_call));
+                }
+                args[0] = cb_call;
+            }
+            let io_flag = if cb_io { "1" } else { "0" };
+            format!("ccall:{cb_args_sig}>{cb_ret_sig}:wrapper:{io_flag}")
         } else {
             let mut arg_tys = Vec::new();
             let mut t = body.clone();
@@ -2098,6 +2818,17 @@ impl Checker {
             }
             // A head may name a data family instance: it is the representation type then.
             let converted = self.convert_type(a, &mut tvs)?;
+            if !derived {
+                if let Some(tf) = self.first_type_synonym_family(&converted) {
+                    return Err(TcError {
+                        loc: a.loc(),
+                        msg: format!(
+                            "Illegal type synonym family application ‘{}’ in instance",
+                            super::types::unqualify(&tf)
+                        ),
+                    });
+                }
+            }
             let normalized = self.normalize(&converted);
             if contains_polytype(&normalized) {
                 return Err(TcError {
@@ -2146,6 +2877,7 @@ impl Checker {
                 &var_kinds,
                 replacing_dict.as_deref(),
             )?;
+            self.check_fundep_coverage(&class, &head, &ctx, &args, &id.binders, &tvs)?;
             earlier
         };
         let dict = match earlier {
@@ -2173,11 +2905,19 @@ impl Checker {
                 Some("OVERLAPPING") => OverlapMode::Overlapping,
                 Some("OVERLAPS") => OverlapMode::Overlaps,
                 Some("INCOHERENT") => OverlapMode::Incoherent,
+                _ if self.incoherent_instances => OverlapMode::Incoherent,
                 _ if self.overlapping_instances => OverlapMode::Overlaps,
                 _ => OverlapMode::None,
             }
         };
         let is_orphan = InstInfo::compute_is_orphan(&dict, &class, &head, &kinds, Some(&self.env.families));
+        if !derived && is_orphan {
+            self.warnings.push((
+                id.loc,
+                format!("Orphan instance: instance {}", super::types::unqualify(&class)),
+                crate::diagnostic::Warning::Orphans,
+            ));
+        }
         self.env.instances.push(InstInfo {
             class,
             nvars: tvs.len() as u32,
@@ -3527,7 +4267,6 @@ impl Checker {
                         None => self.fresh_derived_dict("Via", &cls_name, &dd.name),
                     };
                     declared.insert(dict.clone(), Some(dd.loc));
-                    let has_supers = self.env.classes.get(&cls_name).is_some_and(|c| !c.supers.is_empty());
                     let is_orphan = InstInfo::compute_is_orphan(&dict, &cls_name, &head, &[], Some(&self.env.families));
                     self.env.instances.push(InstInfo {
                         class: cls_name.clone(),
@@ -3543,31 +4282,17 @@ impl Checker {
                     });
                     let rep_args = deferred_rep.as_ref().map_or_else(|| ctx[0].args.clone(), |p| p.args.clone());
                     self.derive_assoc_types(&cls_name, &head, &rep_args, tvs_len as u32);
-                    if let Some(rep_pred) = deferred_rep {
-                        pending.push(PendingNewtypeBody {
-                            dict,
-                            class: cls_name,
-                            head,
-                            nvars: tvs_len as u32,
-                            ctx,
-                            rep_pred,
-                            loc: dd.loc,
-                        });
-                    } else if has_supers {
-                        let rep_pred = ctx[0].clone();
-                        pending.push(PendingNewtypeBody {
-                            dict,
-                            class: cls_name,
-                            head,
-                            nvars: tvs_len as u32,
-                            ctx,
-                            rep_pred,
-                            loc: dd.loc,
-                        });
-                    } else {
-                        let p = self.fresh_name("gd");
-                        self.out.push(TopBind { name: dict, body: Core::Lam(p.clone(), Box::new(Core::Var(p))) });
-                    }
+                    let rep_pred = deferred_rep.unwrap_or_else(|| ctx[0].clone());
+                    pending.push(PendingNewtypeBody {
+                        dict,
+                        class: cls_name,
+                        head,
+                        nvars: tvs_len as u32,
+                        ctx,
+                        rep_pred,
+                        check_coercible: true,
+                        loc: dd.loc,
+                    });
                 }
                 continue;
             }
@@ -3742,7 +4467,6 @@ impl Checker {
                     None => self.fresh_derived_dict("GND", &cls_name, &dd.name),
                 };
                 declared.insert(dict.clone(), Some(dd.loc));
-                let has_supers = self.env.classes.get(&cls_name).is_some_and(|c| !c.supers.is_empty());
                 let is_orphan = InstInfo::compute_is_orphan(&dict, &cls_name, &heads, &[], Some(&self.env.families));
                 self.env.instances.push(InstInfo {
                     class: cls_name.clone(),
@@ -3758,34 +4482,114 @@ impl Checker {
                 });
                 let rep_args = deferred_rep.as_ref().map_or_else(|| ctx[0].args.clone(), |p| p.args.clone());
                 self.derive_assoc_types(&cls_name, &heads, &rep_args, tvs_len as u32);
-                if let Some(rep_pred) = deferred_rep {
-                    pending.push(PendingNewtypeBody {
-                        dict,
-                        class: cls_name,
-                        head: heads,
-                        nvars: tvs_len as u32,
-                        ctx,
-                        rep_pred,
-                        loc: dd.loc,
-                    });
-                } else if has_supers {
-                    let rep_pred = ctx[0].clone();
-                    pending.push(PendingNewtypeBody {
-                        dict,
-                        class: cls_name,
-                        head: heads,
-                        nvars: tvs_len as u32,
-                        ctx,
-                        rep_pred,
-                        loc: dd.loc,
-                    });
-                } else {
-                    let p = self.fresh_name("gd");
-                    self.out.push(TopBind { name: dict, body: Core::Lam(p.clone(), Box::new(Core::Var(p))) });
-                }
+                let rep_pred = deferred_rep.unwrap_or_else(|| ctx[0].clone());
+                pending.push(PendingNewtypeBody {
+                    dict,
+                    class: cls_name,
+                    head: heads,
+                    nvars: tvs_len as u32,
+                    ctx,
+                    rep_pred,
+                    check_coercible: standalone.is_some(),
+                    loc: dd.loc,
+                });
             }
         }
         Ok(())
+    }
+
+    fn first_type_synonym_family(&self, ty: &Ty) -> Option<String> {
+        match ty.strip_kind_sig() {
+            Ty::Con(c) => self.env.families.get(c).is_some_and(|f| !f.data).then(|| c.clone()),
+            Ty::App(f, a) => self.first_type_synonym_family(f).or_else(|| self.first_type_synonym_family(a)),
+            Ty::Forall(_, _, b) | Ty::ForallVis(_, b) | Ty::Qual(_, b) => self.first_type_synonym_family(b),
+            _ => None,
+        }
+    }
+
+    fn register_patsyn_req(&mut self, names: &[String], ty: &Type, loc: Loc) {
+        fn collect_gens(ty: &Ty, out: &mut HashSet<u32>) {
+            match ty {
+                Ty::Gen(i) => { out.insert(*i); }
+                Ty::App(f, a) => { collect_gens(f, out); collect_gens(a, out); }
+                Ty::Forall(_, ps, b) | Ty::Qual(ps, b) => {
+                    for p in ps {
+                        for a in &p.args {
+                            collect_gens(a, out);
+                        }
+                    }
+                    collect_gens(b, out);
+                }
+                Ty::ForallVis(_, b) => collect_gens(b, out),
+                _ => {}
+            }
+        }
+        let mut cur = ty;
+        let mut tvs: Vec<String> = Vec::new();
+        if let Type::Forall { binders, body, .. } = cur {
+            for b in binders {
+                if !tvs.contains(&b.name) {
+                    tvs.push(b.name.clone());
+                }
+            }
+            cur = body;
+        }
+        let Type::Qual(req_cs, after_req) = cur else { return };
+        let req_cs: Vec<&Type> = req_cs
+            .iter()
+            .filter(|c| !matches!(c, Type::Con(q, _) if q.name == "()") && !matches!(c, Type::Tuple(v, _) if v.is_empty()))
+            .collect();
+        if req_cs.is_empty() {
+            return;
+        }
+        let mut body = after_req.as_ref();
+        loop {
+            match body {
+                Type::Forall { body: b, .. } | Type::Qual(_, b) | Type::Fun(_, b) | Type::MultFun(_, _, b) => {
+                    body = b;
+                }
+                _ => break,
+            }
+        }
+        let saved_loc = self.loc;
+        self.loc = loc;
+        let mut preds = Vec::new();
+        let mut ok = true;
+        for c in req_cs {
+            match self.convert_context_item(c, &mut tvs) {
+                Ok(ps) => preds.extend(ps),
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        let res_ty = if ok { self.convert_type(body, &mut tvs).ok() } else { None };
+        self.loc = saved_loc;
+        let Some(res_ty) = res_ty else { return };
+        let mut res_gens = HashSet::new();
+        collect_gens(&res_ty, &mut res_gens);
+        preds.retain(|p| {
+            let mut pg = HashSet::new();
+            for a in &p.args {
+                collect_gens(a, &mut pg);
+            }
+            pg.is_subset(&res_gens)
+        });
+        if preds.is_empty() {
+            return;
+        }
+        let scheme = Scheme {
+            nvars: tvs.len() as u32,
+            preds,
+            ty: res_ty,
+            names: tvs,
+            visible: Vec::new(),
+            lifted_vars: Vec::new(),
+        };
+        for name in names {
+            self.env.patsyn_req.insert(format!("{}.{name}", self.module), scheme.clone());
+        }
     }
 
     /// The associated type instances of a newtype-derived or via-derived instance: each of the
@@ -3856,6 +4660,48 @@ impl Checker {
             let pred = super::types::subst_gen_pred(p, &skolems);
             self.add_given(Given { pred, ev: Core::Var(d.clone()) });
         }
+        if pending.check_coercible {
+            if let (Some(head_last), Some(rep_last)) = (pending.head.last(), pending.rep_pred.args.last()) {
+                let eta = self.constructor_class_arity(&pending.class);
+                let extra: Vec<Ty> = (0..eta)
+                    .map(|i| self.metas.fresh_skolem(&format!("vk{i}")))
+                    .collect();
+                let lhs = Ty::apps(subst_gen(head_last, &skolems), extra.clone());
+                let rhs = Ty::apps(subst_gen(rep_last, &skolems), extra);
+                let coerce_pred = Pred {
+                    class: "GHC.Types.Coercible".into(),
+                    args: vec![rhs.clone(), lhs.clone()],
+                };
+                let cev = self.fresh_name("nc");
+                let coerce_ok = self.with_speculative(|tc| {
+                    tc.with_recovery_scope(|tc| {
+                        let (_, res) = tc.solve(vec![Wanted {
+                            pred: coerce_pred,
+                            ev: cev,
+                            loc: pending.loc,
+                            origin: super::WantedOrigin::Other,
+                        }])?;
+                        if res.is_empty() {
+                            Ok(())
+                        } else {
+                            Err(TcError { loc: pending.loc, msg: String::new() })
+                        }
+                    })
+                });
+                if coerce_ok.is_err() {
+                    self.givens.truncate(givens_len);
+                    let r_show = self.show(&rhs);
+                    let l_show = self.show(&lhs);
+                    return Err(TcError {
+                        loc: pending.loc,
+                        msg: format!(
+                            "Couldn't match representation of type ‘{r_show}’ with that of ‘{l_show}’\n  arising from the ‘deriving’ clause for ‘{}’",
+                            super::types::unqualify(&pending.class),
+                        ),
+                    });
+                }
+            }
+        }
         let wanted_pred = super::types::subst_gen_pred(&pending.rep_pred, &skolems);
         let ev = self.fresh_name("nd");
         let outer_wanted = std::mem::take(&mut self.wanted);
@@ -3888,6 +4734,60 @@ impl Checker {
         let cls_info = self.env.classes.get(&pending.class).cloned();
         let mut dict_expr = Core::Var(ev.clone());
         if let Some(info) = cls_info {
+            if info.nparams as usize == pending.head.len()
+                && info.nparams as usize == pending.rep_pred.args.len()
+            {
+                let rep_head_skols: Vec<Ty> =
+                    pending.rep_pred.args.iter().map(|t| subst_gen(t, &skolems)).collect();
+                let target_head_skols: Vec<Ty> =
+                    pending.head.iter().map(|t| subst_gen(t, &skolems)).collect();
+                let open_given = self.has_open_coercible_given();
+                for (mname, mscheme) in &info.methods {
+                    if (mscheme.nvars as usize) < (info.nparams as usize) {
+                        continue;
+                    }
+                    let m_extra = mscheme.nvars as usize - info.nparams as usize;
+                    let mskols: Vec<Ty> = (0..m_extra)
+                        .map(|i| self.metas.fresh_skolem(&format!("nm{i}")))
+                        .collect();
+                    let mut rep_sub = rep_head_skols.clone();
+                    let mut head_sub = target_head_skols.clone();
+                    rep_sub.extend(mskols.iter().cloned());
+                    head_sub.extend(mskols);
+                    let mut rep_mty = subst_gen(&mscheme.ty, &rep_sub);
+                    let mut head_mty = subst_gen(&mscheme.ty, &head_sub);
+                    if mscheme.preds.len() > 1 {
+                        let rep_ps: Vec<Pred> = mscheme.preds[1..]
+                            .iter()
+                            .map(|p| super::types::subst_gen_pred(p, &rep_sub))
+                            .collect();
+                        let head_ps: Vec<Pred> = mscheme.preds[1..]
+                            .iter()
+                            .map(|p| super::types::subst_gen_pred(p, &head_sub))
+                            .collect();
+                        rep_mty = Ty::Qual(rep_ps, std::rc::Rc::new(rep_mty));
+                        head_mty = Ty::Qual(head_ps, std::rc::Rc::new(head_mty));
+                    }
+                    let ok = match self.check_coercible(&rep_mty, &head_mty) {
+                        super::solve::CoerceResult::Solved => true,
+                        super::solve::CoerceResult::Defer => open_given,
+                        super::solve::CoerceResult::Fail(_) => false,
+                    };
+                    if !ok {
+                        self.givens.truncate(givens_len);
+                        let r_show = self.show(&rep_mty);
+                        let l_show = self.show(&head_mty);
+                        return Err(TcError {
+                            loc: pending.loc,
+                            msg: format!(
+                                "Couldn't match representation of type ‘{r_show}’ with that of ‘{l_show}’\n  arising from the coercion of the method ‘{}’ in the ‘deriving’ clause for ‘{}’",
+                                super::types::unqualify(mname),
+                                super::types::unqualify(&pending.class),
+                            ),
+                        });
+                    }
+                }
+            }
             let nsupers = info.supers.len();
             let nmethods = info.methods.len();
             let total_fields = nsupers + nmethods;
@@ -4300,6 +5200,64 @@ impl Checker {
             })
             .collect())
     }
+    /// Validates a `type role T r1 ... rn` declaration against inferred roles:
+    /// `Phantom < Representational < Nominal`; an explicit role cannot weaken an inferred role.
+    fn check_role_annotation(
+        &self,
+        key: &str,
+        short_name: &str,
+        roles: &[crate::syntax::ast::Role],
+        loc: Loc,
+    ) -> TR<()> {
+        use crate::syntax::ast::Role;
+        let rank = |r: Role| -> u8 {
+            match r {
+                Role::Phantom => 0,
+                Role::Representational => 1,
+                Role::Nominal => 2,
+                Role::Infer => 3,
+            }
+        };
+        let show_role = |r: Role| -> &'static str {
+            match r {
+                Role::Phantom => "phantom",
+                Role::Representational => "representational",
+                Role::Nominal => "nominal",
+                Role::Infer => "_",
+            }
+        };
+        // Abstract datatypes in `.hs-boot` files may declare any role (checked against `.hs`).
+        if let Some(tc) = self.env.tycons.get(key) {
+            if tc.is_boot_abstract {
+                return Ok(());
+            }
+        }
+        let is_class_or_family = self.env.classes.contains_key(key) || self.env.families.contains_key(key);
+        for (idx, &decl_role) in roles.iter().enumerate() {
+            if decl_role == Role::Infer {
+                continue;
+            }
+            let inferred = if is_class_or_family {
+                Role::Nominal
+            } else {
+                let mut visiting = HashSet::new();
+                visiting.insert((key.to_string(), idx));
+                self.infer_tycon_param_role(key, idx, &mut visiting)
+            };
+            if rank(decl_role) < rank(inferred) {
+                return Err(TcError {
+                    loc,
+                    msg: format!(
+                        "Role mismatch on variable {} of ‘{short_name}’:\n  Annotation says {} but role {} is required",
+                        idx + 1,
+                        show_role(decl_role),
+                        show_role(inferred),
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 struct PendingNewtypeBody {
@@ -4309,6 +5267,7 @@ struct PendingNewtypeBody {
     nvars: u32,
     ctx: Vec<Pred>,
     rep_pred: Pred,
+    check_coercible: bool,
     loc: Loc,
 }
 
@@ -4567,6 +5526,7 @@ pub fn instantiate_method(mscheme: &Scheme, nparams: u32, head: &[Ty]) -> Scheme
         visible: mscheme.visible.iter().filter_map(|index| index.checked_sub(nparams)).collect(),
         preds,
         ty,
+        lifted_vars: mscheme.lifted_vars.iter().filter_map(|index| index.checked_sub(nparams)).collect(),
     }
 }
 

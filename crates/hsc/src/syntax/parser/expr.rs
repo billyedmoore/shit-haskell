@@ -316,13 +316,8 @@ impl Parser {
                     && self.exts.is_on("RecursiveDo") =>
             {
                 self.bump();
-                let mut stmts = self.do_block(|p| p.stmt_in_qdo(Some(&qual)))?;
-                let last = stmts.pop();
-                let mut out = Vec::new();
-                if !stmts.is_empty() {
-                    out.push(rec_stmt(stmts, Some(&qual), loc));
-                }
-                out.extend(last);
+                let stmts = self.do_block(|p| p.stmt_in_qdo(Some(&qual)))?;
+                let out = segment_mdo_stmts(stmts, Some(&qual), loc);
                 Ok(Expr::QDo(qual, out, loc))
             }
             Tok::VarId(s) if s == "static" && self.real() && self.exts.is_on("StaticPointers") => {
@@ -352,14 +347,8 @@ impl Parser {
             }
             Tok::VarId(s) if s == "mdo" && self.real() && self.exts.is_on("RecursiveDo") => {
                 self.bump();
-                let mut stmts = self.do_block(|p| p.stmt())?;
-                // `mdo { ss; e }` is `do { rec { ss }; e }`.
-                let last = stmts.pop();
-                let mut out = Vec::new();
-                if !stmts.is_empty() {
-                    out.push(rec_stmt(stmts, None, loc));
-                }
-                out.extend(last);
+                let stmts = self.do_block(|p| p.stmt())?;
+                let out = segment_mdo_stmts(stmts, None, loc);
                 Ok(Expr::Do(out, loc))
             }
             _ => self.fexp(),
@@ -509,13 +498,54 @@ impl Parser {
         Expr::TyApp(Box::new(Expr::Var(from_label, loc)), Type::Lit(Lit::Str(label), loc), loc)
     }
 
+    /// `OverloadedRecordUpdate`: `setField @"field"` (unqualified, requiring `RebindableSyntax`).
+    fn mk_set_field(&self, field: String, loc: Loc) -> Expr {
+        Expr::TyApp(
+            Box::new(Expr::Var(QName::unqual("setField"), loc)),
+            Type::Lit(Lit::Str(field), loc),
+            loc,
+        )
+    }
+
+    /// Desugar an overloaded record update along a dotted field chain `f1.f2... = val`.
+    fn apply_nested_set(&self, target: Expr, chain: &[String], val: Expr, floc: Loc, depth: usize) -> Expr {
+        match chain {
+            [] => target,
+            [field] => Expr::App(
+                Box::new(Expr::App(Box::new(self.mk_set_field(field.clone(), floc)), Box::new(target))),
+                Box::new(val),
+            ),
+            [head, tail @ ..] => {
+                let tmp = format!("oru%{depth}");
+                let tmp_ref = Expr::Var(QName::unqual(tmp.clone()), floc);
+                let inner_target = Expr::App(Box::new(self.mk_get_field(head.clone(), floc)), Box::new(tmp_ref.clone()));
+                let inner_upd = self.apply_nested_set(inner_target, tail, val, floc, depth + 1);
+                let body = Expr::App(
+                    Box::new(Expr::App(Box::new(self.mk_set_field(head.clone(), floc)), Box::new(tmp_ref))),
+                    Box::new(inner_upd),
+                );
+                let decl = Decl::PatBind {
+                    pat: Pat::Var(tmp, floc),
+                    rhs: Rhs { body: Body::Plain(target), wheres: Vec::new() },
+                    loc: floc,
+                };
+                Expr::Let(vec![decl], Box::new(body), floc)
+            }
+        }
+    }
+
     /// `C { f = e, g, .. }` construction, or `e { f = e }` update.
     fn record_braces(&mut self, e: Expr) -> PResult<Expr> {
         let loc = e.loc();
+        let is_con = matches!(e, Expr::Con(..));
+        let overloaded_upd = !is_con && self.exts.is_on("OverloadedRecordUpdate");
+        if !overloaded_upd {
+            self.require_ext("TraditionalRecordSyntax")?;
+        }
         self.bump();
         // Record braces open an explicit layout context, as in GHC.
         self.ctx.push(super::Ctx::Explicit);
-        let mut fields = Vec::new();
+        let mut fields: Vec<(QName, Vec<String>, Option<Expr>, Loc)> = Vec::new();
         let mut dotdot = false;
         loop {
             if self.at_special('}') {
@@ -526,15 +556,34 @@ impl Parser {
                 self.bump();
                 dotdot = true;
             } else {
+                let floc = self.loc();
                 let f = self.qvar()?;
+                let mut subs = Vec::new();
+                if overloaded_upd {
+                    while self.real()
+                        && self.at_varsym(".")
+                        && !self.raw().space_before
+                        && !self.raw().space_after
+                        && matches!(self.peek_raw(1), Tok::VarId(_))
+                    {
+                        self.bump();
+                        let sub = match self.tok().clone() {
+                            Tok::VarId(s) => s,
+                            _ => return self.unexpected(),
+                        };
+                        self.bump();
+                        subs.push(sub);
+                    }
+                }
                 let val = if self.at_res(ROp::Eq) {
                     self.bump();
                     // In a pattern, a field may be a view pattern (`C { f = view -> p }`).
                     Some(self.list_elem()?)
                 } else {
+                    self.require_ext("NamedFieldPuns")?;
                     None
                 };
-                fields.push((f, val));
+                fields.push((f, subs, val, floc));
             }
             if self.at_special(',') {
                 self.bump();
@@ -547,7 +596,7 @@ impl Parser {
         match e {
             Expr::Con(con, _) => Ok(Expr::RecCon {
                 con,
-                fields,
+                fields: fields.into_iter().map(|(f, _, v, _)| (f, v)).collect(),
                 dotdot,
                 loc,
             }),
@@ -555,7 +604,49 @@ impl Parser {
                 if dotdot {
                     return self.err("record wildcard in update");
                 }
-                Ok(Expr::RecUpd(Box::new(other), fields, loc))
+                if overloaded_upd && !fields.is_empty() {
+                    if !self.exts.is_on("RebindableSyntax") {
+                        return Err(ParseError {
+                            line: loc.line,
+                            col: loc.col,
+                            msg: "OverloadedRecordUpdate cannot be used without RebindableSyntax".into(),
+                        });
+                    }
+                    let mut acc = other;
+                    for (f, subs, val, floc) in fields {
+                        if f.qual.is_some() {
+                            return Err(ParseError {
+                                line: floc.line,
+                                col: floc.col,
+                                msg: "Illegal qualified field name in overloaded record update".into(),
+                            });
+                        }
+                        let rhs = match val {
+                            Some(v) => v,
+                            None => {
+                                if !subs.is_empty() {
+                                    return Err(ParseError {
+                                        line: floc.line,
+                                        col: floc.col,
+                                        msg: "Record punning is not allowed on nested fields".into(),
+                                    });
+                                }
+                                self.require_ext("NamedFieldPuns")?;
+                                Expr::Var(QName::unqual(f.name.clone()), floc)
+                            }
+                        };
+                        let mut chain = Vec::with_capacity(1 + subs.len());
+                        chain.push(f.name);
+                        chain.extend(subs);
+                        acc = self.apply_nested_set(acc, &chain, rhs, floc, 0);
+                    }
+                    return Ok(acc);
+                }
+                Ok(Expr::RecUpd(
+                    Box::new(other),
+                    fields.into_iter().map(|(f, _, v, _)| (f, v)).collect(),
+                    loc,
+                ))
             }
         }
     }
@@ -578,6 +669,7 @@ impl Parser {
         match self.tok().clone() {
             Tok::VarSym(_) if self.at_neg_lit() || self.at_lexical_neg() => {
                 let lexical = self.at_lexical_neg();
+                let neg_lit = self.at_neg_lit();
                 self.bump();
                 let inner = if lexical {
                     if self.real() && self.starts_block_argument() {
@@ -590,6 +682,22 @@ impl Parser {
                 };
                 match inner {
                     Expr::Lit(Lit::Prim(p), _) => Ok(Expr::Lit(Lit::Prim(negate_prim(p)), loc)),
+                    Expr::Lit(Lit::Int(s), _) if neg_lit => {
+                        let neg = if let Some(rest) = s.strip_prefix('-') {
+                            rest.to_string()
+                        } else {
+                            format!("-{s}")
+                        };
+                        Ok(Expr::Lit(Lit::Int(neg), loc))
+                    }
+                    Expr::Lit(Lit::Frac(s), _) if neg_lit => {
+                        let neg = if let Some(rest) = s.strip_prefix('-') {
+                            rest.to_string()
+                        } else {
+                            format!("-{s}")
+                        };
+                        Ok(Expr::Lit(Lit::Frac(neg), loc))
+                    }
                     expr => Ok(Expr::OpChain(vec![OpItem::Neg(loc), OpItem::Operand(expr)], loc)),
                 }
             }
@@ -999,6 +1107,15 @@ impl Parser {
             self.bump();
             return Ok(Expr::Con(QName::unqual("()"), loc));
         }
+        if self.at_kw(Kw::Type) {
+            if !self.exts.is_on("ExplicitNamespaces") {
+                return self.err("The ‘type’ namespace requires ExplicitNamespaces");
+            }
+            self.bump();
+            let t = self.sigtype()?;
+            self.expect_special(')')?;
+            return Ok(Expr::EmbType(t, loc));
+        }
         if self.at_special(',') {
             return self.tuple_rest(vec![None], loc);
         }
@@ -1048,6 +1165,9 @@ impl Parser {
         if self.at_special(',') {
             return self.tuple_rest(vec![Some(first)], loc);
         }
+        if self.at_special(';') {
+            return self.or_pat_rest(vec![first], loc);
+        }
         if self.at_res(ROp::RArrow) {
             // ViewPatterns: `(f -> p)`, converted to a pattern by `expr_to_pat`.
             self.bump();
@@ -1057,11 +1177,32 @@ impl Parser {
             if self.at_special(',') {
                 return self.tuple_rest(vec![Some(view)], loc);
             }
+            // The first alternative of an or-pattern: `(f -> p; g -> q)`.
+            if self.at_special(';') {
+                return self.or_pat_rest(vec![view], loc);
+            }
             self.expect_special(')')?;
             return Ok(view);
         }
         self.expect_special(')')?;
         Ok(first)
+    }
+
+    /// Alternatives of a parenthesised or-pattern `(p1; p2; ...)` after the first.
+    fn or_pat_rest(&mut self, mut alts: Vec<Expr>, loc: Loc) -> PResult<Expr> {
+        if !self.exts.is_on("OrPatterns") {
+            return Err(ParseError {
+                line: loc.line,
+                col: loc.col,
+                msg: "Illegal or-pattern\nEnable OrPatterns to use or-patterns.".into(),
+            });
+        }
+        while self.at_special(';') {
+            self.bump();
+            alts.push(self.list_elem()?);
+        }
+        self.expect_special(')')?;
+        Ok(Expr::OrPat(alts, loc))
     }
 
     /// The operator token at the cursor, without consuming it, if any.
@@ -1117,6 +1258,9 @@ impl Parser {
         }
         self.bump();
         self.expect_special(')')?;
+        if elems.iter().any(Option::is_none) && elems.iter().any(Option::is_some) {
+            self.require_ext("TupleSections")?;
+        }
         Ok(Expr::Tuple(elems, loc))
     }
 
@@ -1131,6 +1275,9 @@ impl Parser {
             }
         }
         self.expect_special(')')?;
+        if elems.iter().any(Option::is_none) && elems.iter().any(Option::is_some) {
+            self.require_ext("TupleSections")?;
+        }
         Ok(Expr::Tuple(elems, loc))
     }
 
@@ -1175,6 +1322,9 @@ impl Parser {
         if self.at_res(ROp::Bar) {
             let mut branches = Vec::new();
             while self.at_res(ROp::Bar) {
+                if !branches.is_empty() {
+                    self.require_ext("ParallelListComp")?;
+                }
                 self.bump();
                 let mut quals = Vec::new();
                 loop {
@@ -1524,6 +1674,360 @@ fn stmt_binders(stmts: &[Stmt]) -> Vec<String> {
     out
 }
 
+/// Segments an `mdo` statement sequence into minimal contiguous `rec` blocks: only statements
+/// participating in a backward reference (or a self-recursive monadic bind) are wrapped in `mfix`,
+/// leaving non-recursive statements (including trailing `IO` reads/writes) outside `rec`.
+fn segment_mdo_stmts(stmts: Vec<Stmt>, qual: Option<&str>, loc: Loc) -> Vec<Stmt> {
+    use std::collections::HashSet;
+    let n = stmts.len();
+    if n <= 1 {
+        return stmts;
+    }
+    let defs: Vec<HashSet<String>> = stmts
+        .iter()
+        .map(|s| stmt_binders(std::slice::from_ref(s)).into_iter().collect())
+        .collect();
+    let uses: Vec<HashSet<String>> = stmts
+        .iter()
+        .map(|s| {
+            let mut free = HashSet::new();
+            let mut bound = HashSet::new();
+            stmt_free_vars(s, &mut bound, &mut free);
+            free
+        })
+        .collect();
+
+    // Find every backward-reference span [i..=j] where statement i references a variable not
+    // already bound by an earlier statement (< i) and bound by statement j (>= i).
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut defs_before: HashSet<String> = HashSet::new();
+    for i in 0..n {
+        let mut furthest: Option<usize> = None;
+        for v in &uses[i] {
+            if defs_before.contains(v) {
+                continue;
+            }
+            let start_j = if matches!(stmts[i], Stmt::Bind { .. }) { i } else { i + 1 };
+            if let Some(j) = (start_j..n).find(|&k| defs[k].contains(v)) {
+                furthest = Some(furthest.map_or(j, |cur| cur.max(j)));
+            }
+        }
+        if let Some(j) = furthest {
+            spans.push((i, j));
+        }
+        defs_before.extend(defs[i].iter().cloned());
+    }
+
+    // Merge overlapping contiguous spans.
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (lo, hi) in spans {
+        if let Some(last) = merged.last_mut() {
+            if lo <= last.1 {
+                last.1 = last.1.max(hi);
+                continue;
+            }
+        }
+        merged.push((lo, hi));
+    }
+
+    let mut iter = stmts.into_iter().enumerate().peekable();
+    let mut out = Vec::new();
+    let mut m_idx = 0;
+    while let Some((idx, stmt)) = iter.next() {
+        if let Some(&(lo, hi)) = merged.get(m_idx) {
+            if idx == lo {
+                let mut seg = vec![stmt];
+                while let Some(&(next_idx, _)) = iter.peek() {
+                    if next_idx <= hi {
+                        seg.push(iter.next().unwrap().1);
+                    } else {
+                        break;
+                    }
+                }
+                out.push(rec_stmt(seg, qual, loc));
+                m_idx += 1;
+                continue;
+            }
+        }
+        out.push(stmt);
+    }
+    out
+}
+
+fn stmt_free_vars(s: &Stmt, bound: &mut std::collections::HashSet<String>, free: &mut std::collections::HashSet<String>) {
+    match s {
+        Stmt::Bind { pat, expr, .. } => {
+            pat_free_vars(pat, bound, free);
+            expr_free_vars(expr, bound, free);
+        }
+        Stmt::Expr { expr, .. } => expr_free_vars(expr, bound, free),
+        Stmt::Let { decls, .. } => {
+            let mut inner = bound.clone();
+            for v in stmt_binders(std::slice::from_ref(s)) {
+                inner.insert(v);
+            }
+            for d in decls {
+                decl_free_vars(d, &inner, free);
+            }
+        }
+    }
+}
+
+fn stmts_free_vars(stmts: &[Stmt], bound: &std::collections::HashSet<String>, free: &mut std::collections::HashSet<String>) {
+    let mut inner = bound.clone();
+    for s in stmts {
+        stmt_free_vars(s, &mut inner, free);
+        for v in stmt_binders(std::slice::from_ref(s)) {
+            inner.insert(v);
+        }
+    }
+}
+
+fn decl_free_vars(d: &Decl, bound: &std::collections::HashSet<String>, free: &mut std::collections::HashSet<String>) {
+    match d {
+        Decl::MultBind { decl, .. } => decl_free_vars(decl, bound, free),
+        Decl::Fun { clauses, .. } => {
+            for cl in clauses {
+                let mut inner = bound.clone();
+                for p in &cl.pats {
+                    pat_free_vars(p, &inner, free);
+                    for (v, _) in crate::rename::pat_vars(p) {
+                        inner.insert(v);
+                    }
+                }
+                rhs_free_vars(&cl.rhs, &inner, free);
+            }
+        }
+        Decl::PatBind { pat, rhs, .. } => {
+            pat_free_vars(pat, bound, free);
+            rhs_free_vars(rhs, bound, free);
+        }
+        Decl::Many(ds) => {
+            for sub in ds {
+                decl_free_vars(sub, bound, free);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rhs_free_vars(rhs: &Rhs, bound: &std::collections::HashSet<String>, free: &mut std::collections::HashSet<String>) {
+    let mut inner = bound.clone();
+    if !rhs.wheres.is_empty() {
+        let dummy = Stmt::Let { decls: rhs.wheres.clone(), loc: Loc::default() };
+        for v in stmt_binders(&[dummy]) {
+            inner.insert(v);
+        }
+        for d in &rhs.wheres {
+            decl_free_vars(d, &inner, free);
+        }
+    }
+    match &rhs.body {
+        Body::Plain(e) => expr_free_vars(e, &inner, free),
+        Body::Guarded(gs) => {
+            for (gstmts, e) in gs {
+                let mut gbound = inner.clone();
+                for gs in gstmts {
+                    stmt_free_vars(gs, &mut gbound, free);
+                    for v in stmt_binders(std::slice::from_ref(gs)) {
+                        gbound.insert(v);
+                    }
+                }
+                expr_free_vars(e, &gbound, free);
+            }
+        }
+    }
+}
+
+fn pat_free_vars(p: &Pat, bound: &std::collections::HashSet<String>, free: &mut std::collections::HashSet<String>) {
+    match p {
+        Pat::View(e, inner, _) => {
+            expr_free_vars(e, bound, free);
+            pat_free_vars(inner, bound, free);
+        }
+        Pat::Splice(e, _) => expr_free_vars(e, bound, free),
+        Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Or(ps, _) => {
+            for x in ps {
+                pat_free_vars(x, bound, free);
+            }
+        }
+        Pat::Rec { fields, .. } => {
+            for (_, mp) in fields {
+                if let Some(x) = mp {
+                    pat_free_vars(x, bound, free);
+                }
+            }
+        }
+        Pat::As(_, x, _) | Pat::Lazy(x, _) | Pat::Bang(x, _) | Pat::Sig(x, _, _) => {
+            pat_free_vars(x, bound, free);
+        }
+        Pat::OpChain(items, _) => {
+            for it in items {
+                if let PatOpItem::Operand(x) = it {
+                    pat_free_vars(x, bound, free);
+                }
+            }
+        }
+        Pat::PatSyn(_, x, _, _) => pat_free_vars(x, bound, free),
+        Pat::Var(..) | Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::TyArg(..) | Pat::EmbType(..) => {}
+    }
+}
+
+fn expr_free_vars(e: &Expr, bound: &std::collections::HashSet<String>, free: &mut std::collections::HashSet<String>) {
+    let record_q = |q: &QName, bound: &std::collections::HashSet<String>, free: &mut std::collections::HashSet<String>| {
+        if q.qual.is_none() && !bound.contains(&q.name) {
+            free.insert(q.name.clone());
+        }
+    };
+    match e {
+        Expr::Var(q, _) => record_q(q, bound, free),
+        Expr::Con(..) | Expr::Lit(..) | Expr::IPVar(..) | Expr::Wild(_) | Expr::NameQuote(..) | Expr::QuoteType(..) | Expr::EmbType(..) => {}
+        Expr::App(f, a) => {
+            expr_free_vars(f, bound, free);
+            expr_free_vars(a, bound, free);
+        }
+        Expr::TyApp(f, _, _) | Expr::Sig(f, _, _) | Expr::AsPat(_, f, _) | Expr::LazyPat(f, _) | Expr::BangPat(f, _) | Expr::Splice(_, f, _) => {
+            expr_free_vars(f, bound, free);
+        }
+        Expr::OrPat(alts, _) => {
+            for a in alts {
+                expr_free_vars(a, bound, free);
+            }
+        }
+        Expr::OpChain(items, _) => {
+            for it in items {
+                match it {
+                    OpItem::Operand(x) => expr_free_vars(x, bound, free),
+                    OpItem::Op(q, _) => record_q(q, bound, free),
+                    OpItem::Neg(_) => {}
+                }
+            }
+        }
+        Expr::ViewPat(a, b, _) => {
+            expr_free_vars(a, bound, free);
+            expr_free_vars(b, bound, free);
+        }
+        Expr::Lam(ps, body, _) => {
+            let mut inner = bound.clone();
+            for p in ps {
+                pat_free_vars(p, &inner, free);
+                for (v, _) in crate::rename::pat_vars(p) {
+                    inner.insert(v);
+                }
+            }
+            expr_free_vars(body, &inner, free);
+        }
+        Expr::Let(ds, body, _) => {
+            let mut inner = bound.clone();
+            let dummy = Stmt::Let { decls: ds.clone(), loc: Loc::default() };
+            for v in stmt_binders(&[dummy]) {
+                inner.insert(v);
+            }
+            for d in ds {
+                decl_free_vars(d, &inner, free);
+            }
+            expr_free_vars(body, &inner, free);
+        }
+        Expr::If(c, t, f, _) => {
+            expr_free_vars(c, bound, free);
+            expr_free_vars(t, bound, free);
+            expr_free_vars(f, bound, free);
+        }
+        Expr::MultiIf(gs, _) => {
+            for (gstmts, rhs) in gs {
+                let mut gbound = bound.clone();
+                for gs in gstmts {
+                    stmt_free_vars(gs, &mut gbound, free);
+                    for v in stmt_binders(std::slice::from_ref(gs)) {
+                        gbound.insert(v);
+                    }
+                }
+                expr_free_vars(rhs, &gbound, free);
+            }
+        }
+        Expr::Case(s, alts, _) => {
+            expr_free_vars(s, bound, free);
+            for a in alts {
+                let mut inner = bound.clone();
+                pat_free_vars(&a.pat, &inner, free);
+                for (v, _) in crate::rename::pat_vars(&a.pat) {
+                    inner.insert(v);
+                }
+                rhs_free_vars(&a.rhs, &inner, free);
+            }
+        }
+        Expr::LamCase(alts, _) => {
+            for a in alts {
+                let mut inner = bound.clone();
+                pat_free_vars(&a.pat, &inner, free);
+                for (v, _) in crate::rename::pat_vars(&a.pat) {
+                    inner.insert(v);
+                }
+                rhs_free_vars(&a.rhs, &inner, free);
+            }
+        }
+        Expr::Do(stmts, _) | Expr::QDo(_, stmts, _) => stmts_free_vars(stmts, bound, free),
+        Expr::Tuple(xs, _) => {
+            for x in xs.iter().flatten() {
+                expr_free_vars(x, bound, free);
+            }
+        }
+        Expr::List(xs, _) => {
+            for x in xs {
+                expr_free_vars(x, bound, free);
+            }
+        }
+        Expr::ArithSeq { from, then, to, .. } => {
+            expr_free_vars(from, bound, free);
+            if let Some(x) = then { expr_free_vars(x, bound, free); }
+            if let Some(x) = to { expr_free_vars(x, bound, free); }
+        }
+        Expr::ListComp(body, branches, _) => {
+            let mut inner = bound.clone();
+            for b in branches {
+                let mut bbound = bound.clone();
+                for s in b {
+                    stmt_free_vars(s, &mut bbound, free);
+                    for v in stmt_binders(std::slice::from_ref(s)) {
+                        bbound.insert(v.clone());
+                        inner.insert(v);
+                    }
+                }
+            }
+            expr_free_vars(body, &inner, free);
+        }
+        Expr::LeftSection(x, op, _) | Expr::RightSection(op, x, _) => {
+            expr_free_vars(x, bound, free);
+            record_q(op, bound, free);
+        }
+        Expr::RecCon { fields, .. } => {
+            for (f, mv) in fields {
+                match mv {
+                    Some(v) => expr_free_vars(v, bound, free),
+                    None => record_q(&QName::unqual(f.name.clone()), bound, free),
+                }
+            }
+        }
+        Expr::RecUpd(r, fields, _) => {
+            expr_free_vars(r, bound, free);
+            for (f, mv) in fields {
+                match mv {
+                    Some(v) => expr_free_vars(v, bound, free),
+                    None => record_q(&QName::unqual(f.name.clone()), bound, free),
+                }
+            }
+        }
+        Expr::Quote(_, Some(x), _) => expr_free_vars(x, bound, free),
+        Expr::Quote(_, None, _) => {}
+        Expr::QuotePat(p, _) => pat_free_vars(p, bound, free),
+        Expr::QuoteDecls(ds, _) => {
+            for d in ds {
+                decl_free_vars(d, bound, free);
+            }
+        }
+    }
+}
+
 /// `rec { ss }` binds the variables of `ss` through a fixed point:
 /// `(v1, .., vn) <- mfix (\ ~(v1, .., vn) -> do { ss; return (v1, .., vn) })`.
 fn rec_stmt(stmts: Vec<Stmt>, qual: Option<&str>, loc: Loc) -> Stmt {
@@ -1576,6 +2080,14 @@ fn negate_prim(p: crate::syntax::token::PrimLit) -> crate::syntax::token::PrimLi
     match p {
         PrimLit::Int(s) => PrimLit::Int(neg(s)),
         PrimLit::Word(s) => PrimLit::Word(neg(s)),
+        PrimLit::Int8(s) => PrimLit::Int8(neg(s)),
+        PrimLit::Word8(s) => PrimLit::Word8(neg(s)),
+        PrimLit::Int16(s) => PrimLit::Int16(neg(s)),
+        PrimLit::Word16(s) => PrimLit::Word16(neg(s)),
+        PrimLit::Int32(s) => PrimLit::Int32(neg(s)),
+        PrimLit::Word32(s) => PrimLit::Word32(neg(s)),
+        PrimLit::Int64(s) => PrimLit::Int64(neg(s)),
+        PrimLit::Word64(s) => PrimLit::Word64(neg(s)),
         PrimLit::Float(s) => PrimLit::Float(neg(s)),
         PrimLit::Double(s) => PrimLit::Double(neg(s)),
         other => other,
