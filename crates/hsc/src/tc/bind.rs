@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::expr::{qkey, wrap_let, STRICT_BIND};
 use super::types::{subst_gen, Pred, Scheme, Ty};
-use super::{Checker, Given, Wanted, TR};
+use super::{Checker, Given, TcError, Wanted, WantedOrigin, TR};
 use crate::core::matcher::{compile_body, compile_rows, CBody, Row};
 use crate::core::Core;
 use crate::syntax::ast::{Alt, Body, Clause, Decl, Expr, Loc, Pat, Rhs, Stmt, Type};
@@ -23,6 +23,8 @@ struct Item<'d> {
     loc: Loc,
     /// Whether the item has a type signature.
     signed: bool,
+    /// A partial type signature (containing `_` or unbound `_name` wildcards) checked during inference.
+    partial_sig: Option<(Type, Loc)>,
     /// Explicit multiplicity annotation from `let %m ...`, if any.
     mult: Option<Ty>,
 }
@@ -62,6 +64,7 @@ impl Checker {
 
         // Signatures, by occurrence name.
         let mut sigs: HashMap<String, Scheme> = HashMap::new();
+        let mut partial_sigs: HashMap<String, (Type, Loc)> = HashMap::new();
         let mut sig_types: HashMap<String, crate::syntax::ast::Type> = HashMap::new();
         let mut bad_sigs: HashSet<String> = HashSet::new();
         if recover && !self.bad_sig_names.is_empty() {
@@ -85,6 +88,28 @@ impl Checker {
                     continue;
                 }
                 self.loc = *loc;
+                if ty.first_wildcard(self.named_wildcards).is_some() {
+                    if let Err(err) = self.check_signature_scope(ty, &[]) {
+                        if recover {
+                            self.record_error(err);
+                            for n in names {
+                                let key = key_of(n);
+                                self.vars.insert(key.clone(), Scheme::error());
+                                self.poisoned_vars.insert(key);
+                                bad_sigs.insert(n.clone());
+                            }
+                            continue;
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                    for n in names {
+                        if !bad_sigs.contains(n) {
+                            partial_sigs.insert(n.clone(), (ty.clone(), *loc));
+                        }
+                    }
+                    continue;
+                }
                 let scheme = if recover {
                     match self.sig_scheme(ty, &[]) {
                         Ok(s) => s,
@@ -102,6 +127,27 @@ impl Checker {
                 } else {
                     self.sig_scheme(ty, &[])?
                 };
+                if !self.allow_ambiguous_types
+                    && self.user_module
+                    && !self.boot
+                    && names.iter().all(|n| !n.starts_with('$') && !n.starts_with('_'))
+                    && !type_has_wildcard(ty)
+                {
+                    if let Err(err) = self.check_signature_ambiguity(&scheme, ty, *loc) {
+                        if recover {
+                            self.record_error(err);
+                            for n in names {
+                                let key = key_of(n);
+                                self.vars.insert(key.clone(), Scheme::error());
+                                self.poisoned_vars.insert(key);
+                                bad_sigs.insert(n.clone());
+                            }
+                            continue;
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
                 let mut kvs = Vec::new();
                 kind_vars_of(ty, false, &mut kvs);
                 let mut vks = Vec::new();
@@ -147,6 +193,7 @@ impl Checker {
                         kind: Kind::Fun(clauses),
                         loc: *loc,
                         signed: sigs.contains_key(name),
+                        partial_sig: partial_sigs.get(name).cloned(),
                         mult: mult_opt,
                     });
                 }
@@ -181,6 +228,7 @@ impl Checker {
                         },
                         loc: *loc,
                         signed: false,
+                        partial_sig: None,
                         mult: mult_opt,
                     });
                 }
@@ -398,6 +446,8 @@ impl Checker {
         self.level += 1;
         let outer_wanted = std::mem::take(&mut self.wanted);
         let outer_deferred = std::mem::take(&mut self.deferred_eqs);
+        let givens_mark = self.givens.len();
+        let saved_skol_binds = self.metas.skol_binds.clone();
 
         let mut mono: Vec<(String, Ty)> = Vec::new();
         for it in items {
@@ -409,8 +459,64 @@ impl Checker {
         }
         let mono_of = |k: &str| mono.iter().find(|(n, _)| n == k).expect("binder").1.clone();
 
+        let mut qskols: Vec<(u32, String)> = Vec::new();
+        let mut partial_givens: Vec<(Pred, String)> = Vec::new();
+        let mut partial_scoped_map: HashMap<String, Vec<(String, Ty)>> = HashMap::new();
+        let mut has_partial = false;
+        let mut has_partial_extra = false;
+        let mut has_partial_no_extra = false;
+
+        for it in items {
+            if let Some((psig_ty, psig_loc)) = &it.partial_sig {
+                has_partial = true;
+                let inst = match self.instantiate_partial_sig(psig_ty, *psig_loc) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.givens.truncate(givens_mark);
+                        self.metas.skol_binds = saved_skol_binds;
+                        self.wanted = outer_wanted;
+                        self.deferred_eqs = outer_deferred;
+                        self.level = outer_level;
+                        return Err(e);
+                    }
+                };
+                if inst.extra_constraints {
+                    has_partial_extra = true;
+                } else {
+                    has_partial_no_extra = true;
+                }
+                qskols.extend(inst.skols);
+                for p in inst.preds {
+                    let dg = self.fresh_name("dg");
+                    self.add_given(Given {
+                        pred: p.clone(),
+                        ev: Core::Var(dg.clone()),
+                    });
+                    partial_givens.push((p, dg));
+                }
+                self.loc = *psig_loc;
+                if let Err(e) = self.unify_at(&mono_of(&it.keys[0]), &inst.ty) {
+                    self.givens.truncate(givens_mark);
+                    self.metas.skol_binds = saved_skol_binds;
+                    self.wanted = outer_wanted;
+                    self.deferred_eqs = outer_deferred;
+                    self.level = outer_level;
+                    return Err(e);
+                }
+                if !inst.scoped.is_empty() {
+                    partial_scoped_map.insert(it.keys[0].clone(), inst.scoped);
+                }
+            }
+        }
+
         let mut single_pat_tree: Option<super::usage::PatUsageTree> = None;
         let mut single_lazy_pat = false;
+        let unsigned_mark = self.unsigned_bind_tys.len();
+        if !not_closed {
+            for (_, t) in &mono {
+                self.unsigned_bind_tys.push(t.clone());
+            }
+        }
         let body_res = self.with_tracking_usage(track_local, |tc| {
             let mut cores: Vec<(String, Core)> = Vec::new();
             for it in items {
@@ -419,8 +525,13 @@ impl Checker {
                     Kind::Fun(clauses) => {
                         let key = it.keys[0].clone();
                         let ty = mono_of(&key);
-                        let core = tc.fun_clauses(clauses, &ty, &it.occ)?;
-                        cores.push((key, core));
+                        let scope_mark = tc.scoped.len();
+                        if let Some(extra) = partial_scoped_map.get(&key) {
+                            tc.scoped.extend(extra.iter().cloned());
+                        }
+                        let core = tc.fun_clauses(clauses, &ty, &it.occ);
+                        tc.scoped.truncate(scope_mark);
+                        cores.push((key, core?));
                     }
                     Kind::Pat { pat, rhs } => {
                         let t = tc.meta();
@@ -469,9 +580,12 @@ impl Checker {
             }
             Ok(cores)
         });
+        self.unsigned_bind_tys.truncate(unsigned_mark);
         let (cores, rhs_usage) = match body_res {
             Ok(v) => v,
             Err(e) => {
+                self.givens.truncate(givens_mark);
+                self.metas.skol_binds = saved_skol_binds;
                 self.wanted = outer_wanted;
                 self.deferred_eqs = outer_deferred;
                 self.level = outer_level;
@@ -507,11 +621,17 @@ impl Checker {
         // Solved at the group's own level: types the solver makes (a functional dependency's
         // improvement) belong to the group and can be generalised (Cabal's `tmpDir = targetDir
         // </> makeRelativePathEx ..`).
-        let solved = self.solve(wanteds);
+        let solved = if has_partial_extra && !qskols.is_empty() {
+            self.solve_allowing_unsolved(wanteds)
+        } else {
+            self.solve(wanteds)
+        };
         self.level = outer_level;
         let (mut ev_binds, residual) = match solved {
             Ok(v) => v,
             Err(e) => {
+                self.givens.truncate(givens_mark);
+                self.metas.skol_binds = saved_skol_binds;
                 self.deferred_eqs = outer_deferred;
                 return Err(e);
             }
@@ -521,8 +641,14 @@ impl Checker {
         let (released, mut residual) = self.release_waiting(residual, Some(outer_level));
         ev_binds.extend(released);
         if let Err(e) = self.retry_deferred() {
+            self.givens.truncate(givens_mark);
+            self.metas.skol_binds = saved_skol_binds;
             self.deferred_eqs = outer_deferred;
             return Err(e);
+        }
+        self.givens.truncate(givens_mark);
+        if !qskols.is_empty() {
+            self.metas.skol_binds = saved_skol_binds;
         }
         let inner_deferred = std::mem::replace(&mut self.deferred_eqs, outer_deferred);
         if !self.metas.poisoned_metas.is_empty() {
@@ -556,10 +682,11 @@ impl Checker {
 
         // (With NoMonomorphismRestriction a variable binding is generalised too.)
         let restricted = not_closed
-            || items.iter().any(|it| match &it.kind {
-                Kind::Pat { .. } => true,
-                Kind::Fun(clauses) => self.monomorphism_restriction && clauses.first().is_some_and(|c| c.value_arity() == 0),
-            });
+            || (!has_partial_extra
+                && items.iter().any(|it| match &it.kind {
+                    Kind::Pat { .. } => true,
+                    Kind::Fun(clauses) => self.monomorphism_restriction && clauses.first().is_some_and(|c| c.value_arity() == 0),
+                }));
 
         // Metas of the group's types that are local to it can be generalised.
         let mut qmetas: Vec<u32> = Vec::new();
@@ -616,7 +743,7 @@ impl Checker {
         // `m` being generalised), as GHC's growThetaTyVars does.
         let mut eq_metas: Vec<Vec<u32>> = Vec::new();
         if !restricted {
-            let pred_metas: Vec<Vec<u32>> = residual
+            let pred_metas: Vec<(Vec<u32>, bool)> = residual
                 .iter()
                 .map(|w| {
                     let p = self.metas_zonk_pred(&w.pred);
@@ -624,22 +751,28 @@ impl Checker {
                     for a in &p.args {
                         self.metas.free_metas(a, &mut ms);
                     }
-                    ms
+                    let has_sk = !qskols.is_empty() && p.args.iter().any(|a| ty_mentions_skol_ids(a, &qskols));
+                    (ms, has_sk)
                 })
                 .collect();
+            let mut eq_sks: Vec<bool> = Vec::new();
             eq_metas = candidate_deferred
                 .iter()
                 .map(|(lhs, rhs, _)| {
                     let mut ms = Vec::new();
                     self.metas.free_metas(lhs, &mut ms);
                     self.metas.free_metas(rhs, &mut ms);
+                    eq_sks.push(
+                        !qskols.is_empty()
+                            && (ty_mentions_skol_ids(lhs, &qskols) || ty_mentions_skol_ids(rhs, &qskols)),
+                    );
                     ms
                 })
                 .collect();
             loop {
                 let mut grew = false;
-                for ms in pred_metas.iter().chain(eq_metas.iter()) {
-                    if ms.iter().any(|m| qmetas.contains(m)) {
+                for (ms, has_sk) in pred_metas.iter().map(|(m, s)| (m, *s)).chain(eq_metas.iter().zip(eq_sks.iter().copied())) {
+                    if has_sk || ms.iter().any(|m| qmetas.contains(m)) {
                         for m in ms {
                             if self.metas.levels[*m as usize] > outer_level && !qmetas.contains(m) {
                                 qmetas.push(*m);
@@ -662,7 +795,8 @@ impl Checker {
             for a in &p.args {
                 self.metas.free_metas(a, &mut ms);
             }
-            if restricted {
+            let mentions_qskol = !qskols.is_empty() && p.args.iter().any(|a| ty_mentions_skol_ids(a, &qskols));
+            if restricted && !mentions_qskol {
                 if std::env::var_os("HSC_DEBUG_MR").is_some() {
                     eprintln!("monomorphism restriction keeps {} for {:?}", self.show_pred(&p), items.iter().map(|i| i.keys.clone()).collect::<Vec<_>>());
                 }
@@ -676,7 +810,16 @@ impl Checker {
                     qmetas.retain(|x| x != m);
                 }
                 floated.push(w);
-            } else if ms.iter().any(|m| qmetas.contains(m)) {
+            } else if mentions_qskol || ms.iter().any(|m| qmetas.contains(m)) {
+                if has_partial_no_extra {
+                    return Err(TcError {
+                        loc: w.loc,
+                        msg: format!(
+                            "No instance for ‘{}’\n    (add an extra-constraints wildcard ‘_ =>’ to the partial type signature to infer it)",
+                            self.show_pred(&p)
+                        ),
+                    });
+                }
                 // A constraint on a generalised variable is quantified, even when it also mentions
                 // variables of the enclosing scope (`MArray a e m` with `a`, `e` from outside), as
                 // GHC does.
@@ -695,7 +838,9 @@ impl Checker {
 
         let mut quantified_eqs: Vec<Pred> = Vec::new();
         for ((lhs, rhs, eq), ms) in candidate_deferred.into_iter().zip(eq_metas) {
-            if ms.iter().any(|m| qmetas.contains(m)) {
+            let mentions_qskol = !qskols.is_empty()
+                && (ty_mentions_skol_ids(&lhs, &qskols) || ty_mentions_skol_ids(&rhs, &qskols));
+            if mentions_qskol || ms.iter().any(|m| qmetas.contains(m)) {
                 quantified_eqs.push(Pred {
                     class: super::solve::EQ_CLASS.into(),
                     args: vec![lhs, rhs],
@@ -711,10 +856,14 @@ impl Checker {
             }
         }
 
-        // Quantified predicates become dictionary parameters.
+        // Quantified predicates become dictionary parameters (explicit partial-sig givens first).
         let mut qpreds: Vec<Pred> = Vec::new();
         let mut dparams: Vec<String> = Vec::new();
         let mut ev_map: Vec<(String, Core)> = Vec::new();
+        for (p, dg) in partial_givens {
+            qpreds.push(self.metas_zonk_pred(&p));
+            dparams.push(dg);
+        }
         for w in quantified {
             let p = self.metas_zonk_pred(&w.pred);
             let idx = match qpreds.iter().position(|q| *q == p) {
@@ -735,9 +884,26 @@ impl Checker {
             }
         }
 
-        let gen = |t: &Ty, metas: &Metas| -> Ty { generalise_ty(metas, t, &qmetas) };
+        let gen = |t: &Ty, metas: &Metas| -> Ty {
+            if qskols.is_empty() {
+                generalise_ty(metas, t, &qmetas)
+            } else {
+                generalise_ty_with_skols(metas, t, &qskols, &qmetas)
+            }
+        };
         let mut used_names = std::collections::HashSet::new();
-        let mut names = Vec::with_capacity(qmetas.len());
+        let mut names = Vec::with_capacity(qskols.len() + qmetas.len());
+        for (_, base) in &qskols {
+            let name = if used_names.insert(base.clone()) {
+                base.clone()
+            } else {
+                (1..)
+                    .map(|i| format!("{base}{i}"))
+                    .find(|n| used_names.insert(n.clone()))
+                    .unwrap()
+            };
+            names.push(name);
+        }
         let mut next_letter = 0u32;
         for &m in &qmetas {
             let hint = self
@@ -765,25 +931,30 @@ impl Checker {
         let debug_groups = std::env::var_os("HSC_DEBUG_GROUPS").is_some();
         let group_poisoned = !self.metas.poisoned_metas.is_empty()
             && qmetas.iter().any(|m| self.metas.poisoned_metas.contains(m));
+        let visible_vars: Vec<u32> = if has_partial && !qskols.is_empty() {
+            (0..qskols.len() as u32).collect()
+        } else {
+            Vec::new()
+        };
         for (k, t) in &mono {
             let is_poisoned = group_poisoned || self.metas.has_poisoned_meta(t);
             let ty = gen(t, &self.metas);
             if debug_groups {
-                eprintln!("group {:?}: {k} :: {} (quantified {})", mono.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), self.show(&self.metas.zonk(t)), qmetas.len());
+                eprintln!("group {:?}: {k} :: {} (quantified {})", mono.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), self.show(&self.metas.zonk(t)), qskols.len() + qmetas.len());
             }
             let preds: Vec<Pred> = qpreds
                 .iter()
                 .map(|p| Pred {
                     class: p.class.clone(),
-                    args: p.args.iter().map(|a| generalise_ty(&self.metas, a, &qmetas)).collect(),
+                    args: p.args.iter().map(|a| gen(a, &self.metas)).collect(),
                 })
                 .collect();
             self.vars.insert(
                 k.clone(),
                 Scheme {
-                    nvars: qmetas.len() as u32,
+                    nvars: (qskols.len() + qmetas.len()) as u32,
                     names: names.clone(),
-                    visible: Vec::new(),
+                    visible: visible_vars.clone(),
                     preds,
                     ty,
                 },
@@ -1415,7 +1586,9 @@ impl Checker {
                 let res_clause = self.with_tracking_usage(track_args, |tc| {
                     let (pats, pat_trees, trailing_ty) =
                         tc.check_pats_with_ty_binders(&c.pats, &slots, &slot_skols, true)?;
+                    let pre_rhs_metas = tc.collect_unbound_unsigned_metas();
                     let body = tc.rhs_body_with_ty_binders(&c.rhs, &res, &slot_skols[arity][trailing_ty..])?;
+                    tc.check_gadt_untouchable(&mark, &pre_rhs_metas, c.loc)?;
                     Ok((pats, pat_trees, body))
                 });
                 match res_clause {
@@ -1447,7 +1620,9 @@ impl Checker {
                 let res_clause = (|| -> TR<_> {
                     let (pats, _, trailing_ty) =
                         self.check_pats_with_ty_binders(&c.pats, &slots, &slot_skols, false)?;
+                    let pre_rhs_metas = self.collect_unbound_unsigned_metas();
                     let body = self.rhs_body_with_ty_binders(&c.rhs, &res, &slot_skols[arity][trailing_ty..])?;
+                    self.check_gadt_untouchable(&mark, &pre_rhs_metas, c.loc)?;
                     Ok((pats, body))
                 })();
                 match res_clause {
@@ -1532,6 +1707,113 @@ impl Checker {
         self.givens.truncate(givens_len);
         Ok(binders.into_iter().rev().fold(matched, |acc, s| Core::Lam(s, Box::new(acc))))
     }
+
+    /// Instantiates a partial type signature at the current inference level:
+    /// - `_` (and unbound `_name` under `NamedWildCards`) in the context marks `extra_constraints`
+    /// - Anonymous `_` in the type gets a distinct fresh meta
+    /// - Each unbound `_name` (under `NamedWildCards`) gets one shared fresh meta
+    /// - Ordinary type variables (and explicitly `forall`-bound variables) become rigid skolems
+    ///   returned in `skols` to be generalised back into the inferred scheme.
+    fn instantiate_partial_sig(&mut self, t: &Type, loc: Loc) -> TR<PartialSigInst> {
+        let saved_loc = self.loc;
+        let saved_scoped = self.scoped.clone();
+        self.loc = loc;
+
+        let outer_scoped_count = explicit_binders(t);
+        let mut explicit_forall: Vec<String> = Vec::new();
+        let mut explicit_ctx: Vec<&Type> = Vec::new();
+        let mut extra_constraints = false;
+        let mut cur = t;
+        loop {
+            match cur {
+                Type::Forall { binders, body, visible: false, .. } => {
+                    for b in binders {
+                        explicit_forall.push(b.name.clone());
+                    }
+                    self.scoped.retain(|(n, _)| !binders.iter().any(|b| b.name == *n));
+                    cur = body;
+                }
+                Type::Qual(ctx, body) => {
+                    for c in ctx {
+                        let is_extra = matches!(c, Type::Wild(_))
+                            || (self.named_wildcards
+                                && matches!(c, Type::Var(n, _) if n.starts_with('_') && !explicit_forall.contains(n)));
+                        if is_extra {
+                            extra_constraints = true;
+                        } else {
+                            explicit_ctx.push(c);
+                        }
+                    }
+                    cur = body;
+                }
+                _ => break,
+            }
+        }
+
+        let mut tvs: Vec<String> = Vec::new();
+        for n in &explicit_forall {
+            super::convert::tvar_index(&mut tvs, n);
+        }
+        let res = (|| -> TR<(Vec<Pred>, Ty)> {
+            let mut raw_preds = Vec::new();
+            for c in explicit_ctx {
+                raw_preds.extend(self.convert_context_item(c, &mut tvs)?);
+            }
+            let raw_ty = self.convert_type(cur, &mut tvs)?;
+            Ok((raw_preds, raw_ty))
+        })();
+        self.scoped = saved_scoped;
+        self.loc = saved_loc;
+        let (raw_preds, raw_ty) = res?;
+
+        let mut vals: Vec<Ty> = Vec::with_capacity(tvs.len());
+        let mut skols: Vec<(u32, String)> = Vec::new();
+        let mut scoped: Vec<(String, Ty)> = Vec::new();
+        for (i, name) in tvs.iter().enumerate() {
+            let is_named_wild =
+                self.named_wildcards && name.starts_with('_') && !explicit_forall.contains(name);
+            if is_named_wild {
+                let m = self.metas.fresh_named(self.level, name);
+                if self.scoped_type_variables {
+                    scoped.push((name.clone(), m.clone()));
+                }
+                vals.push(m);
+            } else {
+                let sk = self.metas.fresh_skolem(name);
+                if let Ty::Skol(id, _) = &sk {
+                    skols.push((*id, name.clone()));
+                }
+                if self.scoped_type_variables && i < outer_scoped_count {
+                    scoped.push((name.clone(), sk.clone()));
+                }
+                vals.push(sk);
+            }
+        }
+
+        let ty = subst_gen(&raw_ty, &vals);
+        let preds = raw_preds
+            .into_iter()
+            .map(|p| Pred {
+                class: p.class,
+                args: p.args.iter().map(|a| subst_gen(a, &vals)).collect(),
+            })
+            .collect();
+        Ok(PartialSigInst {
+            ty,
+            preds,
+            extra_constraints,
+            skols,
+            scoped,
+        })
+    }
+}
+
+struct PartialSigInst {
+    ty: Ty,
+    preds: Vec<Pred>,
+    extra_constraints: bool,
+    skols: Vec<(u32, String)>,
+    scoped: Vec<(String, Ty)>,
 }
 
 use super::types::Metas;
@@ -1553,6 +1835,65 @@ fn generalise_ty(metas: &Metas, t: &Ty, qmetas: &[u32]) -> Ty {
         Ty::App(f, a) => Ty::app(generalise_ty(metas, &f, qmetas), generalise_ty(metas, &a, qmetas)),
         Ty::ForallVis(id, b) => Ty::ForallVis(id, std::rc::Rc::new(generalise_ty(metas, &b, qmetas))),
         other => other,
+    }
+}
+
+/// Replaces the listed partial-signature skolems (`0..qskols.len()`) and metas
+/// (`qskols.len()..`) with generic variables.
+fn generalise_ty_with_skols(metas: &Metas, t: &Ty, qskols: &[(u32, String)], qmetas: &[u32]) -> Ty {
+    let p = metas.prune(t);
+    if let Some((m, a, b)) = p.as_fun_mult() {
+        let gm = generalise_ty_with_skols(metas, &m, qskols, qmetas);
+        let ga = generalise_ty_with_skols(metas, a, qskols, qmetas);
+        let gb = generalise_ty_with_skols(metas, b, qskols, qmetas);
+        return Ty::mult_fun(gm, ga, gb);
+    }
+    match p {
+        Ty::Skol(id, name) => match qskols.iter().position(|(s, _)| *s == id) {
+            Some(i) => Ty::Gen(i as u32),
+            None => Ty::Skol(id, name),
+        },
+        Ty::Meta(m) => match qmetas.iter().position(|q| *q == m) {
+            Some(i) => Ty::Gen((qskols.len() + i) as u32),
+            None => Ty::Meta(m),
+        },
+        Ty::App(f, a) => Ty::app(
+            generalise_ty_with_skols(metas, &f, qskols, qmetas),
+            generalise_ty_with_skols(metas, &a, qskols, qmetas),
+        ),
+        Ty::Qual(ps, b) => Ty::Qual(
+            ps.iter()
+                .map(|pr| Pred {
+                    class: pr.class.clone(),
+                    args: pr.args.iter().map(|a| generalise_ty_with_skols(metas, a, qskols, qmetas)).collect(),
+                })
+                .collect(),
+            std::rc::Rc::new(generalise_ty_with_skols(metas, &b, qskols, qmetas)),
+        ),
+        Ty::Forall(ids, ps, b) => Ty::Forall(
+            ids,
+            ps.iter()
+                .map(|pr| Pred {
+                    class: pr.class.clone(),
+                    args: pr.args.iter().map(|a| generalise_ty_with_skols(metas, a, qskols, qmetas)).collect(),
+                })
+                .collect(),
+            std::rc::Rc::new(generalise_ty_with_skols(metas, &b, qskols, qmetas)),
+        ),
+        Ty::ForallVis(id, b) => Ty::ForallVis(id, std::rc::Rc::new(generalise_ty_with_skols(metas, &b, qskols, qmetas))),
+        other => other,
+    }
+}
+
+fn ty_mentions_skol_ids(t: &Ty, qskols: &[(u32, String)]) -> bool {
+    match t {
+        Ty::Skol(id, _) => qskols.iter().any(|(s, _)| s == id),
+        Ty::App(f, a) => ty_mentions_skol_ids(f, qskols) || ty_mentions_skol_ids(a, qskols),
+        Ty::ForallVis(_, b) => ty_mentions_skol_ids(b, qskols),
+        Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
+            ty_mentions_skol_ids(b, qskols) || ps.iter().any(|p| p.args.iter().any(|a| ty_mentions_skol_ids(a, qskols)))
+        }
+        _ => false,
     }
 }
 
@@ -2014,5 +2355,298 @@ fn core_nodes(e: &Core) -> usize {
                     .sum::<usize>()
         }
         Core::Con(_, args) | Core::Prim(_, args) => args.iter().map(core_nodes).sum(),
+    }
+}
+
+pub(super) fn type_has_wildcard(t: &Type) -> bool {
+    t.first_wildcard(true).is_some()
+}
+
+fn collect_ast_type_vars(t: &Type, out: &mut Vec<String>) {
+    match t {
+        Type::Var(v, _) => out.push(v.clone()),
+        Type::App(f, a) | Type::Fun(f, a) | Type::Sig(f, a) => {
+            collect_ast_type_vars(f, out);
+            collect_ast_type_vars(a, out);
+        }
+        Type::MultFun(m, f, a) => {
+            collect_ast_type_vars(m, out);
+            collect_ast_type_vars(f, out);
+            collect_ast_type_vars(a, out);
+        }
+        Type::List(e, _) => collect_ast_type_vars(e, out),
+        Type::Tuple(ts, _) => {
+            for e in ts {
+                collect_ast_type_vars(e, out);
+            }
+        }
+        Type::Qual(cs, b) => {
+            for c in cs {
+                collect_ast_type_vars(c, out);
+            }
+            collect_ast_type_vars(b, out);
+        }
+        Type::Forall { binders, body, .. } => {
+            for b in binders {
+                if let Some(k) = &b.kind {
+                    collect_ast_type_vars(k, out);
+                }
+            }
+            collect_ast_type_vars(body, out);
+        }
+        Type::OpChain(items, _) => {
+            for it in items {
+                if let crate::syntax::ast::TypeOpItem::Operand(inner) = it {
+                    collect_ast_type_vars(inner, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_kind_deps(t: &Type, deps: &mut Vec<(String, String)>) {
+    match t {
+        Type::Forall { binders, body, .. } => {
+            for b in binders {
+                if let Some(k) = &b.kind {
+                    let mut kvs = Vec::new();
+                    collect_ast_type_vars(k, &mut kvs);
+                    for kv in kvs {
+                        deps.push((b.name.clone(), kv));
+                    }
+                }
+            }
+            collect_kind_deps(body, deps);
+        }
+        Type::Qual(_, b) => collect_kind_deps(b, deps),
+        _ => {}
+    }
+}
+
+impl Checker {
+    /// GHC's self-subsumption ambiguity check (`NoAllowAmbiguousTypes`):
+    /// Skolemize `scheme` to rigid `skolems` with given `ctx[skolems]`, instantiate `scheme`
+    /// with fresh metas `metas` and wanted `ctx[metas]`, unify `ty[metas] ~ ty[skolems]`, and
+    /// solve wanteds + deferred equalities. If unification fails or any wanted / deferred equality
+    /// remains unsolved (e.g., an unconstrained variable under a non-injective type family or an
+    /// unreferenced constrained variable), the signature is ambiguous.
+    pub(super) fn check_signature_ambiguity(&mut self, scheme: &Scheme, ast_ty: &Type, loc: Loc) -> TR<()> {
+        if scheme.nvars == 0 {
+            return Ok(());
+        }
+        // Custom type errors / Unsatisfiable constraints intentionally reject or discharge calls.
+        if scheme.preds.iter().any(|p| {
+            let c = super::types::unqualify(&p.class);
+            c == "TypeError" || c == "Unsatisfiable"
+        }) {
+            return Ok(());
+        }
+        let mut kind_deps = Vec::new();
+        collect_kind_deps(ast_ty, &mut kind_deps);
+        let mut ambiguous_msg: Option<String> = None;
+        let _ = self.with_speculative(|tc| {
+            tc.with_recovery_scope(|tc| -> TR<()> {
+                tc.loc = loc;
+                tc.level += 1;
+                let skolems: Vec<Ty> = (0..scheme.nvars as usize)
+                    .map(|i| {
+                        let name = scheme.names.get(i).map(String::as_str).unwrap_or("a");
+                        tc.metas.fresh_skolem(name)
+                    })
+                    .collect();
+                let metas: Vec<Ty> = (0..scheme.nvars as usize)
+                    .map(|i| {
+                        let name = scheme.names.get(i).map(String::as_str).unwrap_or("a");
+                        tc.metas.fresh_named(tc.level, name)
+                    })
+                    .collect();
+                for p in &scheme.preds {
+                    let gpred = super::types::subst_gen_pred(p, &skolems);
+                    let ev = tc.fresh_name("ag");
+                    tc.add_given(Given { pred: gpred, ev: Core::Var(ev) });
+                }
+                let ty_s = subst_gen(&scheme.ty, &skolems);
+                let ty_m = subst_gen(&scheme.ty, &metas);
+                let mut extra_wanteds: Vec<Wanted> = Vec::new();
+                if tc.unify_ambig_types(&ty_m, &ty_s, loc, &mut extra_wanteds).is_err() {
+                    ambiguous_msg = Some(format!(
+                        "Ambiguous type variable in signature ‘{}’\n  (Use AllowAmbiguousTypes to allow ambiguous types)",
+                        tc.show_scheme(scheme),
+                    ));
+                    return Err(TcError { loc, msg: String::new() });
+                }
+                // Propagate PolyKinds kind dependencies: if `a :: k` is determined (`a_m ~ a_s`),
+                // then its kind variable `k` is also determined (`k_m ~ k_s`).
+                if !kind_deps.is_empty() {
+                    let mut changed = true;
+                    while changed {
+                        changed = false;
+                        for (vname, kname) in &kind_deps {
+                            let Some(vi) = scheme.names.iter().position(|n| n == vname) else { continue };
+                            let Some(ki) = scheme.names.iter().position(|n| n == kname) else { continue };
+                            if tc.metas.prune(&metas[vi]) == skolems[vi] && tc.metas.prune(&metas[ki]) != skolems[ki] {
+                                if tc.unify_at(&metas[ki], &skolems[ki]).is_ok() {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                // If every quantified variable is already uniquely determined by the body type
+                // (and kind dependencies), every wanted `P[metas]` is identical to given `P[skolems]`.
+                if metas.iter().enumerate().all(|(i, m)| tc.metas.prune(m) == skolems[i]) && extra_wanteds.is_empty() {
+                    return Err(TcError { loc, msg: String::new() });
+                }
+                let mut wanteds: Vec<Wanted> = scheme
+                    .preds
+                    .iter()
+                    .map(|p| Wanted {
+                        pred: super::types::subst_gen_pred(p, &metas),
+                        ev: tc.fresh_name("aw"),
+                        loc,
+                        origin: WantedOrigin::Other,
+                    })
+                    .collect();
+                wanteds.extend(extra_wanteds);
+                let solve_res = tc.solve(wanteds).and_then(|(binds, mut residual)| {
+                    if !residual.is_empty() && !tc.coercions.is_empty() {
+                        let mut progress = false;
+                        for m_ty in &metas {
+                            if let Ty::Meta(m) = tc.metas.prune(m_ty) {
+                                if let Some(t) = tc.coercible_partner_nominal(m) {
+                                    tc.metas.set_subst(m, Some(t));
+                                    progress = true;
+                                }
+                            }
+                        }
+                        if progress {
+                            let (_, rest) = tc.solve(residual)?;
+                            residual = rest;
+                        }
+                    }
+                    Ok((binds, residual))
+                });
+                match solve_res {
+                    Err(_) => {
+                        ambiguous_msg = Some(format!(
+                            "Ambiguous type variable in signature ‘{}’\n  (Use AllowAmbiguousTypes to allow ambiguous types)",
+                            tc.show_scheme(scheme),
+                        ));
+                    }
+                    Ok((_, residual)) => {
+                        if let Some(w) = residual.first() {
+                            let p = tc.metas_zonk_pred(&w.pred);
+                            ambiguous_msg = Some(format!(
+                                "Ambiguous type variable arising from a use of ‘{}’ in type signature\n  (Use AllowAmbiguousTypes to allow ambiguous types)",
+                                tc.show_pred(&p),
+                            ));
+                        } else {
+                            let stuck = tc.deferred_eqs.iter().find(|eq| {
+                                let l = tc.normalize(&eq.lhs);
+                                let r = tc.normalize(&eq.rhs);
+                                l.strip_kind_sig() != r.strip_kind_sig()
+                            });
+                            if let Some(eq) = stuck {
+                                let l = tc.normalize(&eq.lhs);
+                                let r = tc.normalize(&eq.rhs);
+                                ambiguous_msg = Some(format!(
+                                    "Couldn't match type ‘{}’ with ‘{}’\n  The type signature is ambiguous (use AllowAmbiguousTypes to allow ambiguous types)",
+                                    tc.show(&l),
+                                    tc.show(&r),
+                                ));
+                            }
+                        }
+                    }
+                }
+                // Always roll back speculative state.
+                Err(TcError { loc, msg: String::new() })
+            })
+        });
+        if let Some(msg) = ambiguous_msg {
+            return Err(TcError { loc, msg });
+        }
+        Ok(())
+    }
+
+    fn unify_ambig_types(
+        &mut self,
+        a: &Ty,
+        b: &Ty,
+        loc: Loc,
+        wanteds: &mut Vec<Wanted>,
+    ) -> TR<()> {
+        match (a, b) {
+            (Ty::Forall(i1, p1, b1), Ty::Forall(i2, p2, b2)) if i1.len() == i2.len() => {
+                let inner_skols: Vec<Ty> = (0..i1.len())
+                    .map(|k| self.metas.fresh_skolem(&format!("as{k}")))
+                    .collect();
+                let ps1: Vec<Pred> = p1.iter().map(|p| super::types::subst_bound_pred(p, i1, &inner_skols)).collect();
+                let ps2: Vec<Pred> = p2.iter().map(|p| super::types::subst_bound_pred(p, i2, &inner_skols)).collect();
+                if ps1.len() == ps2.len() {
+                    for (q1, q2) in ps1.iter().zip(&ps2) {
+                        if q1.class == q2.class && q1.args.len() == q2.args.len() {
+                            for (u, v) in q1.args.iter().zip(&q2.args) {
+                                let _ = self.unify_at(u, v);
+                            }
+                        }
+                    }
+                }
+                for gp in ps2 {
+                    let ev = self.fresh_name("ag");
+                    self.add_given(Given { pred: gp, ev: Core::Var(ev) });
+                }
+                for wp in ps1 {
+                    wanteds.push(Wanted {
+                        pred: wp,
+                        ev: self.fresh_name("aw"),
+                        loc,
+                        origin: WantedOrigin::Other,
+                    });
+                }
+                let nb1 = super::types::subst_bound(b1, i1, &inner_skols);
+                let nb2 = super::types::subst_bound(b2, i2, &inner_skols);
+                self.unify_ambig_types(&nb1, &nb2, loc, wanteds)
+            }
+            (Ty::ForallVis(i1, b1), Ty::ForallVis(i2, b2)) => {
+                let sk = self.metas.fresh_skolem("av");
+                let nb1 = super::types::subst_bound(b1, &[*i1], std::slice::from_ref(&sk));
+                let nb2 = super::types::subst_bound(b2, &[*i2], std::slice::from_ref(&sk));
+                self.unify_ambig_types(&nb1, &nb2, loc, wanteds)
+            }
+            (Ty::Qual(p1, b1), Ty::Qual(p2, b2)) => {
+                if p1.len() == p2.len() {
+                    for (q1, q2) in p1.iter().zip(p2) {
+                        if q1.class == q2.class && q1.args.len() == q2.args.len() {
+                            for (u, v) in q1.args.iter().zip(&q2.args) {
+                                let _ = self.unify_at(u, v);
+                            }
+                        }
+                    }
+                }
+                for p in p2 {
+                    let ev = self.fresh_name("ag");
+                    self.add_given(Given { pred: p.clone(), ev: Core::Var(ev) });
+                }
+                for p in p1 {
+                    wanteds.push(Wanted {
+                        pred: p.clone(),
+                        ev: self.fresh_name("aw"),
+                        loc,
+                        origin: WantedOrigin::Other,
+                    });
+                }
+                self.unify_ambig_types(b1, b2, loc, wanteds)
+            }
+            _ => {
+                if let (Some((a1, a2)), Some((b1, b2))) = (a.as_fun(), b.as_fun()) {
+                    // Contravariant argument position, covariant result position.
+                    self.unify_ambig_types(b1, a1, loc, wanteds)?;
+                    self.unify_ambig_types(a2, b2, loc, wanteds)
+                } else {
+                    self.unify_at(a, b)
+                }
+            }
+        }
     }
 }

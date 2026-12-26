@@ -197,6 +197,10 @@ pub struct Checker {
     /// GeneralizedNewtypeDeriving: a newtype derives most classes through its representation.
     pub newtype_deriving: bool,
     pub derive_anyclass: bool,
+    pub allow_ambiguous_types: bool,
+    /// Data constructors (`Mod.Con`) in scope in the current module (from the renamer);
+    /// `None` disables visibility filtering (used by unit tests checking ASTs directly).
+    pub visible_cons: Option<std::collections::HashSet<String>>,
     /// MonomorphismRestriction (on unless the module turns it off).
     pub monomorphism_restriction: bool,
     /// The monads of the typed quotations being checked, innermost last (their splices share them).
@@ -278,6 +282,9 @@ pub struct Checker {
     pub all_instances_visible: bool,
     /// Recursion depth guard for flattening type-family applications during meta occurs-checks.
     flatten_depth: usize,
+    /// Inferred types of enclosing unsigned generalized bindings, whose unbound metas are
+    /// untouchable under local GADT equality refinements.
+    pub(super) unsigned_bind_tys: Vec<Ty>,
 }
 
 /// The module name of built-in syntax.
@@ -355,6 +362,8 @@ impl Checker {
             overloaded_lists: false,
             newtype_deriving: false,
             derive_anyclass: false,
+            allow_ambiguous_types: false,
+            visible_cons: None,
             monomorphism_restriction: true,
             quote_monads: Vec::new(),
             flex_kinds: Vec::new(),
@@ -387,6 +396,7 @@ impl Checker {
             visible_modules: None,
             all_instances_visible: false,
             flatten_depth: 0,
+            unsigned_bind_tys: Vec::new(),
         };
         c.install_builtins();
         c
@@ -1235,17 +1245,30 @@ impl Checker {
         if info.injective.is_empty() || args.len() != info.arity {
             return None;
         }
-        let candidates: Vec<env::FamEqn> =
-            info.equations.iter().filter(|q| matches!(q.rhs.split_apps().0, Ty::Con(c) if *c == head)).cloned().collect();
-        let [eqn] = candidates.as_slice() else { return None };
+        let eqns: Vec<env::FamEqn> = info.equations.clone();
         let injective = info.injective.clone();
-        let fresh: Vec<Ty> = (0..eqn.nvars).map(|_| self.meta()).collect();
-        let rhs = types::subst_gen(&eqn.rhs, &fresh);
-        let pats: Vec<Ty> = eqn.args.iter().map(|p| types::subst_gen(p, &fresh)).collect();
         // Already determined: nothing to improve (so that the equation is not deferred forever).
         if injective.iter().all(|&i| !self.has_metas(&args[i])) {
             return None;
         }
+        let mut candidates: Vec<env::FamEqn> = Vec::new();
+        for q in eqns {
+            if !matches!(q.rhs.split_apps().0, Ty::Con(c) if *c == head) {
+                continue;
+            }
+            let cp = self.metas.checkpoint();
+            let fresh: Vec<Ty> = (0..q.nvars).map(|_| self.meta()).collect();
+            let rhs = types::subst_gen(&q.rhs, &fresh);
+            let compatible = self.rhs_matches_injective_target(&rhs, &other);
+            self.metas.rollback(cp);
+            if compatible {
+                candidates.push(q);
+            }
+        }
+        let [eqn] = candidates.as_slice() else { return None };
+        let fresh: Vec<Ty> = (0..eqn.nvars).map(|_| self.meta()).collect();
+        let rhs = types::subst_gen(&eqn.rhs, &fresh);
+        let pats: Vec<Ty> = eqn.args.iter().map(|p| types::subst_gen(p, &fresh)).collect();
         Some((|| {
             // The right-hand side may itself apply families (`XRec (GhcPass p) a = GenLocated (Anno a) a`).
             self.unify_fam(&rhs, &other)?;
@@ -1254,6 +1277,27 @@ impl Checker {
             }
             Ok(())
         })())
+    }
+
+    /// Speculative compatibility check for injective type-family improvement: returns `true`
+    /// unless a rigid non-family constructor structure in `rhs` provably conflicts with `target`.
+    fn rhs_matches_injective_target(&mut self, rhs: &Ty, target: &Ty) -> bool {
+        let a = self.metas.prune(rhs).strip_kind_sig().clone();
+        let b = self.metas.prune(target).strip_kind_sig().clone();
+        if matches!(a, Ty::Meta(_)) || matches!(b, Ty::Meta(_)) {
+            return true;
+        }
+        if self.family_app(&a).is_some() || self.family_app(&b).is_some() {
+            return true;
+        }
+        match (&a, &b) {
+            (Ty::Con(c1), Ty::Con(c2)) => c1 == c2,
+            (Ty::Skol(s1, _), Ty::Skol(s2, _)) => s1 == s2,
+            (Ty::App(f1, x1), Ty::App(f2, x2)) => {
+                self.rhs_matches_injective_target(f1, f2) && self.rhs_matches_injective_target(x1, x2)
+            }
+            _ => false,
+        }
     }
 
     /// Parses a `GHC.TypeNats` / `GHC.TypeLits` type-level natural literal (`#42`).
@@ -2288,6 +2332,79 @@ impl Checker {
             || self.skol_kinds != mark.skol_kinds
             || self.skol_kind_tys != mark.skol_kind_tys
             || self.existential_skols.len() > mark.existentials
+    }
+
+    /// Collects currently-unbound unification variables appearing in the inferred types of
+    /// enclosing unsigned generalized bindings.
+    pub(super) fn collect_unbound_unsigned_metas(&self) -> Vec<u32> {
+        if self.unsigned_bind_tys.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for ty in &self.unsigned_bind_tys {
+            self.metas.free_metas(ty, &mut out);
+        }
+        out.sort_unstable();
+        out.dedup();
+        out.retain(|&m| matches!(self.metas.prune(&Ty::Meta(m)), Ty::Meta(k) if k == m));
+        out
+    }
+
+    /// Enforces OutsideIn(X) untouchability for GADT equality refinements: if the current
+    /// branch introduced a non-trivial local GADT equality on an outer/scrutinee skolem, none of
+    /// the enclosing unsigned binding's previously-unbound signature metas (`pre_rhs_metas`) may
+    /// be constrained inside the branch.
+    pub(super) fn check_gadt_untouchable(
+        &self,
+        mark: &AltMark,
+        pre_rhs_metas: &[u32],
+        loc: Loc,
+    ) -> TR<()> {
+        if pre_rhs_metas.is_empty() {
+            return Ok(());
+        }
+        let local_ex_ids: Vec<u32> = self.existential_skols[mark.existentials..]
+            .iter()
+            .map(|(id, _, _)| *id)
+            .collect();
+        let introduced_skol_eq = self.metas.skol_binds.iter().any(|(sk_id, rhs)| {
+            !mark.skol.contains_key(sk_id)
+                && !local_ex_ids.contains(sk_id)
+                && !matches!(rhs.strip_kind_sig(), Ty::Skol(id, _) if id == sk_id)
+        });
+        let introduced_given_eq = self.givens[mark.givens..].iter().any(|g| {
+            let c = types::unqualify(&g.pred.class);
+            (c == "~" || c == "~~")
+                && g.pred.args.len() >= 2
+                && {
+                    let n = g.pred.args.len();
+                    let l = self.metas.prune(&g.pred.args[n - 2]);
+                    let r = self.metas.prune(&g.pred.args[n - 1]);
+                    l.strip_kind_sig() != r.strip_kind_sig()
+                }
+        });
+        if !introduced_skol_eq && !introduced_given_eq {
+            return Ok(());
+        }
+        for &m in pre_rhs_metas {
+            let pruned = self.metas.prune(&Ty::Meta(m));
+            let constrained = match pruned {
+                Ty::Meta(k) if k == m => false,
+                // Aliasing to a fresh inner unbound meta (e.g. `undefined :: a`) does not constrain `m`.
+                Ty::Meta(k) if (k as usize) >= mark.meta_mark => false,
+                _ => true,
+            };
+            if constrained {
+                let actual = self.show(&pruned);
+                return Err(TcError {
+                    loc,
+                    msg: format!(
+                        "Could not deduce expected type from GADT pattern match (actual type ‘{actual}’)\n  Untouchable type variable cannot be unified under a GADT equality refinement\n  (Add a type signature for the enclosing binding)"
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Ends an alternative, answering the evidence bindings of the constraints solved in it (to
@@ -3538,6 +3655,15 @@ data FamBox = forall a. FamBox a (F a)
 badFam (FamBox _ y) = y
 "#,
             ),
+            (
+                "fam_eq_box_inferred_untouchable",
+                r#"
+type family F a
+data FamEqBox where
+  FamEqBox :: forall a. (F a ~ MyInt) => a -> F a -> FamEqBox
+unFamEqBoxInferred (FamEqBox _ y) = y
+"#,
+            ),
         ];
         for (name, snippet) in cases {
             let body = format!("{PRELUDE_DEFS}\n{snippet}\n");
@@ -3603,8 +3729,6 @@ unEqBoxLet b = let EqBox x = b in x
 
 unFamEqBox :: FamEqBox -> MyInt
 unFamEqBox (FamEqBox _ y) = y
-
-unFamEqBoxInferred (FamEqBox _ y) = y
 
 goodGadt :: G a -> a
 goodGadt (MkG x) = Just x

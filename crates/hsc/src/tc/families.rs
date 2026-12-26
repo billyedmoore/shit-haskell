@@ -1340,6 +1340,17 @@ impl Checker {
                     }
                 }
             }
+            if !data && !default && !info.injective.is_empty() {
+                self.check_equation_injectivity(
+                    name,
+                    short_name,
+                    info,
+                    &pats,
+                    &rhs_ty,
+                    &implicit_kinds_compatible,
+                    &pat_kinds_compatible,
+                )?;
+            }
         }
         let eqn = FamEqn {
             nvars: tvs.len() as u32,
@@ -1356,6 +1367,201 @@ impl Checker {
         Ok(())
     }
 
+    /// Validates that a new equation for an injective type family satisfies GHC's
+    /// `TypeFamilyDependencies` rules:
+    /// 1. RHS cannot be headed by a type synonym family application.
+    /// 2. If RHS is a bare type variable, every injective LHS argument must be a bare type variable.
+    /// 3. Every type variable appearing in an injective LHS position must appear in an injective
+    ///    position in the RHS.
+    /// 4. If the RHS unifies with an earlier equation's RHS under substitution `S`, then `S` must
+    ///    make all injective LHS arguments equal (unless shadowed by an earlier equation in a
+    ///    closed type family).
+    #[allow(clippy::too_many_arguments)]
+    fn check_equation_injectivity(
+        &self,
+        _name: &str,
+        short_name: &str,
+        info: &FamilyInfo,
+        pats: &[Ty],
+        rhs: &Ty,
+        implicit_kinds_compatible: &dyn Fn(&FamEqn) -> bool,
+        pat_kinds_compatible: &dyn Fn(&FamEqn, &std::collections::HashMap<u32, Ty>) -> bool,
+    ) -> TR<()> {
+        let rhs_bare = rhs.strip_kind_sig();
+        let (rhs_head, _) = rhs_bare.split_apps();
+        if matches!(rhs_head, Ty::Con(c) if self.env.families.get(c).is_some_and(|f| !f.data)) {
+            return self.err(format!(
+                "Type family equation violates the family's injectivity annotation for ‘{short_name}’\nRHS of injective type family equation cannot be a type family application."
+            ));
+        }
+        if matches!(rhs_bare, Ty::Gen(_)) {
+            for &pos in &info.injective {
+                if let Some(p) = pats.get(pos) {
+                    if !matches!(p.strip_kind_sig(), Ty::Gen(_)) {
+                        return self.err(format!(
+                            "Type family equation violates the family's injectivity annotation for ‘{short_name}’\nRHS is a bare type variable, so injective LHS patterns must be bare type variables."
+                        ));
+                    }
+                }
+            }
+        }
+        // Every type variable in an injective LHS argument must be determined by the RHS.
+        let mut rhs_inj_vars = std::collections::HashSet::new();
+        self.collect_injective_gens(rhs_bare, &mut rhs_inj_vars);
+        for &pos in &info.injective {
+            if let Some(p) = pats.get(pos) {
+                let mut lhs_vars = std::collections::HashSet::new();
+                collect_all_gens(p, &mut lhs_vars);
+                if lhs_vars.iter().any(|v| !rhs_inj_vars.contains(v)) {
+                    return self.err(format!(
+                        "Type family equation violates the family's injectivity annotation for ‘{short_name}’\nType variable in injective LHS position is not determined by the RHS."
+                    ));
+                }
+            }
+        }
+        // Pairwise check against all existing equations.
+        let mut fresh_wild = info.equations.iter().map(|e| e.nvars).max().unwrap_or(0) + 1000;
+        for existing in &info.equations {
+            if existing.default || !implicit_kinds_compatible(existing) {
+                continue;
+            }
+            let shifted_rhs = shift_gen(rhs, existing.nvars);
+            let mut subst = std::collections::HashMap::new();
+            if !self.unify_rhs_injective(&existing.rhs, &shifted_rhs, &mut subst, &mut fresh_wild) {
+                continue;
+            }
+            if !pat_kinds_compatible(existing, &subst) {
+                continue;
+            }
+            let injective_lhs_equal = info.injective.iter().all(|&pos| {
+                let Some(old_p) = existing.args.get(pos) else { return true };
+                let Some(new_p) = pats.get(pos) else { return true };
+                let old_inst = apply_pat_subst(old_p, &subst);
+                let new_inst = apply_pat_subst(&shift_gen(new_p, existing.nvars), &subst);
+                old_inst.strip_kind_sig() == new_inst.strip_kind_sig()
+            });
+            if injective_lhs_equal {
+                continue;
+            }
+            if info.closed {
+                // In a closed family, if an earlier equation matches the instantiated new LHS,
+                // then this equation is unreachable on those inputs and cannot violate injectivity.
+                let new_lhs_inst: Vec<Ty> = pats
+                    .iter()
+                    .map(|p| apply_pat_subst(&shift_gen(p, existing.nvars), &subst))
+                    .collect();
+                let shadowed = info.equations.iter().any(|earlier| {
+                    if earlier.default || earlier.args.len() != new_lhs_inst.len() {
+                        return false;
+                    }
+                    let mut msub = vec![None; earlier.nvars as usize];
+                    earlier.args.iter().zip(&new_lhs_inst).all(|(ep, arg)| {
+                        matches!(match_pat(ep, arg, &mut msub), Match::Yes)
+                    })
+                });
+                if shadowed {
+                    continue;
+                }
+            }
+            return self.err(format!(
+                "Type family equation violates the family's injectivity annotation for ‘{short_name}’"
+            ));
+        }
+        Ok(())
+    }
+
+    fn collect_injective_gens(&self, t: &Ty, out: &mut std::collections::HashSet<u32>) {
+        let t = t.strip_kind_sig();
+        match t {
+            Ty::Gen(g) => {
+                out.insert(*g);
+            }
+            Ty::App(..) => {
+                let (head, args) = t.split_apps();
+                if let Ty::Con(c) = head.strip_kind_sig() {
+                    if let Some(fam) = self.env.families.get(c) {
+                        if !fam.data {
+                            for &pos in &fam.injective {
+                                if let Some(a) = args.get(pos) {
+                                    self.collect_injective_gens(a, out);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+                self.collect_injective_gens(head, out);
+                for a in args {
+                    self.collect_injective_gens(a, out);
+                }
+            }
+            Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
+                for p in ps {
+                    for a in &p.args {
+                        self.collect_injective_gens(a, out);
+                    }
+                }
+                self.collect_injective_gens(b, out);
+            }
+            Ty::ForallVis(_, b) => self.collect_injective_gens(b, out),
+            _ => {}
+        }
+    }
+
+    fn unify_rhs_injective(
+        &self,
+        a: &Ty,
+        b: &Ty,
+        subst: &mut std::collections::HashMap<u32, Ty>,
+        fresh: &mut u32,
+    ) -> bool {
+        let a = deref_pat(a, subst);
+        let b = deref_pat(b, subst);
+        let a0 = a.strip_kind_sig();
+        let b0 = b.strip_kind_sig();
+        if a0 == b0 {
+            return true;
+        }
+        let is_non_data_fam = |t: &Ty| -> bool {
+            matches!(t.split_apps().0.strip_kind_sig(), Ty::Con(c) if self.env.families.get(c).is_some_and(|f| !f.data))
+        };
+        if is_non_data_fam(a0) || is_non_data_fam(b0) {
+            // A stuck type synonym family call could reduce to anything; treat conservatively as unifiable.
+            if let Ty::Gen(v) = a0 {
+                let w = Ty::Gen(*fresh);
+                *fresh += 1;
+                subst.insert(*v, w);
+            } else if let Ty::Gen(v) = b0 {
+                let w = Ty::Gen(*fresh);
+                *fresh += 1;
+                subst.insert(*v, w);
+            }
+            return true;
+        }
+        match (a0, b0) {
+            (Ty::Gen(v), t) | (t, Ty::Gen(v)) => {
+                if occurs_pat(*v, t, subst) {
+                    false
+                } else {
+                    subst.insert(*v, t.clone());
+                    true
+                }
+            }
+            (Ty::App(f1, a1), Ty::App(f2, a2)) => {
+                self.unify_rhs_injective(f1, f2, subst, fresh)
+                    && self.unify_rhs_injective(a1, a2, subst, fresh)
+            }
+            (Ty::Con(c1), Ty::Con(c2)) => c1 == c2,
+            (Ty::Con(c), Ty::App(f, m)) | (Ty::App(f, m), Ty::Con(c))
+                if c == super::types::ARROW
+                    && matches!(deref_pat(f, subst).strip_kind_sig(), Ty::Con(fc) if fc == super::types::FUN) =>
+            {
+                self.unify_rhs_injective(m, &Ty::con(super::types::MULT_MANY), subst, fresh)
+            }
+            _ => false,
+        }
+    }
+
     /// Find a type synonym family in a pattern. Data families can appear in patterns.
     fn type_family_application<'t>(&self, t: &'t Ty) -> Option<&'t Ty> {
         let (head, args) = t.split_apps();
@@ -1363,6 +1569,28 @@ impl Checker {
             return Some(t);
         }
         args.into_iter().find_map(|arg| self.type_family_application(arg))
+    }
+}
+
+fn collect_all_gens(t: &Ty, out: &mut std::collections::HashSet<u32>) {
+    match t {
+        Ty::Gen(g) => {
+            out.insert(*g);
+        }
+        Ty::App(f, a) => {
+            collect_all_gens(f, out);
+            collect_all_gens(a, out);
+        }
+        Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
+            for p in ps {
+                for a in &p.args {
+                    collect_all_gens(a, out);
+                }
+            }
+            collect_all_gens(b, out);
+        }
+        Ty::ForallVis(_, b) => collect_all_gens(b, out),
+        _ => {}
     }
 }
 

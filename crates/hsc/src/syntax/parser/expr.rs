@@ -316,13 +316,8 @@ impl Parser {
                     && self.exts.is_on("RecursiveDo") =>
             {
                 self.bump();
-                let mut stmts = self.do_block(|p| p.stmt_in_qdo(Some(&qual)))?;
-                let last = stmts.pop();
-                let mut out = Vec::new();
-                if !stmts.is_empty() {
-                    out.push(rec_stmt(stmts, Some(&qual), loc));
-                }
-                out.extend(last);
+                let stmts = self.do_block(|p| p.stmt_in_qdo(Some(&qual)))?;
+                let out = segment_mdo_stmts(stmts, Some(&qual), loc);
                 Ok(Expr::QDo(qual, out, loc))
             }
             Tok::VarId(s) if s == "static" && self.real() && self.exts.is_on("StaticPointers") => {
@@ -352,14 +347,8 @@ impl Parser {
             }
             Tok::VarId(s) if s == "mdo" && self.real() && self.exts.is_on("RecursiveDo") => {
                 self.bump();
-                let mut stmts = self.do_block(|p| p.stmt())?;
-                // `mdo { ss; e }` is `do { rec { ss }; e }`.
-                let last = stmts.pop();
-                let mut out = Vec::new();
-                if !stmts.is_empty() {
-                    out.push(rec_stmt(stmts, None, loc));
-                }
-                out.extend(last);
+                let stmts = self.do_block(|p| p.stmt())?;
+                let out = segment_mdo_stmts(stmts, None, loc);
                 Ok(Expr::Do(out, loc))
             }
             _ => self.fexp(),
@@ -1522,6 +1511,354 @@ fn stmt_binders(stmts: &[Stmt]) -> Vec<String> {
         }
     }
     out
+}
+
+/// Segments an `mdo` statement sequence into minimal contiguous `rec` blocks: only statements
+/// participating in a backward reference (or a self-recursive monadic bind) are wrapped in `mfix`,
+/// leaving non-recursive statements (including trailing `IO` reads/writes) outside `rec`.
+fn segment_mdo_stmts(stmts: Vec<Stmt>, qual: Option<&str>, loc: Loc) -> Vec<Stmt> {
+    use std::collections::HashSet;
+    let n = stmts.len();
+    if n <= 1 {
+        return stmts;
+    }
+    let defs: Vec<HashSet<String>> = stmts
+        .iter()
+        .map(|s| stmt_binders(std::slice::from_ref(s)).into_iter().collect())
+        .collect();
+    let uses: Vec<HashSet<String>> = stmts
+        .iter()
+        .map(|s| {
+            let mut free = HashSet::new();
+            let mut bound = HashSet::new();
+            stmt_free_vars(s, &mut bound, &mut free);
+            free
+        })
+        .collect();
+
+    // Find every backward-reference span [i..=j] where statement i references a variable not
+    // already bound by an earlier statement (< i) and bound by statement j (>= i).
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut defs_before: HashSet<String> = HashSet::new();
+    for i in 0..n {
+        let mut furthest: Option<usize> = None;
+        for v in &uses[i] {
+            if defs_before.contains(v) {
+                continue;
+            }
+            let start_j = if matches!(stmts[i], Stmt::Bind { .. }) { i } else { i + 1 };
+            if let Some(j) = (start_j..n).find(|&k| defs[k].contains(v)) {
+                furthest = Some(furthest.map_or(j, |cur| cur.max(j)));
+            }
+        }
+        if let Some(j) = furthest {
+            spans.push((i, j));
+        }
+        defs_before.extend(defs[i].iter().cloned());
+    }
+
+    // Merge overlapping contiguous spans.
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (lo, hi) in spans {
+        if let Some(last) = merged.last_mut() {
+            if lo <= last.1 {
+                last.1 = last.1.max(hi);
+                continue;
+            }
+        }
+        merged.push((lo, hi));
+    }
+
+    let mut iter = stmts.into_iter().enumerate().peekable();
+    let mut out = Vec::new();
+    let mut m_idx = 0;
+    while let Some((idx, stmt)) = iter.next() {
+        if let Some(&(lo, hi)) = merged.get(m_idx) {
+            if idx == lo {
+                let mut seg = vec![stmt];
+                while let Some(&(next_idx, _)) = iter.peek() {
+                    if next_idx <= hi {
+                        seg.push(iter.next().unwrap().1);
+                    } else {
+                        break;
+                    }
+                }
+                out.push(rec_stmt(seg, qual, loc));
+                m_idx += 1;
+                continue;
+            }
+        }
+        out.push(stmt);
+    }
+    out
+}
+
+fn stmt_free_vars(s: &Stmt, bound: &mut std::collections::HashSet<String>, free: &mut std::collections::HashSet<String>) {
+    match s {
+        Stmt::Bind { pat, expr, .. } => {
+            pat_free_vars(pat, bound, free);
+            expr_free_vars(expr, bound, free);
+        }
+        Stmt::Expr { expr, .. } => expr_free_vars(expr, bound, free),
+        Stmt::Let { decls, .. } => {
+            let mut inner = bound.clone();
+            for v in stmt_binders(std::slice::from_ref(s)) {
+                inner.insert(v);
+            }
+            for d in decls {
+                decl_free_vars(d, &inner, free);
+            }
+        }
+    }
+}
+
+fn stmts_free_vars(stmts: &[Stmt], bound: &std::collections::HashSet<String>, free: &mut std::collections::HashSet<String>) {
+    let mut inner = bound.clone();
+    for s in stmts {
+        stmt_free_vars(s, &mut inner, free);
+        for v in stmt_binders(std::slice::from_ref(s)) {
+            inner.insert(v);
+        }
+    }
+}
+
+fn decl_free_vars(d: &Decl, bound: &std::collections::HashSet<String>, free: &mut std::collections::HashSet<String>) {
+    match d {
+        Decl::MultBind { decl, .. } => decl_free_vars(decl, bound, free),
+        Decl::Fun { clauses, .. } => {
+            for cl in clauses {
+                let mut inner = bound.clone();
+                for p in &cl.pats {
+                    pat_free_vars(p, &inner, free);
+                    for (v, _) in crate::rename::pat_vars(p) {
+                        inner.insert(v);
+                    }
+                }
+                rhs_free_vars(&cl.rhs, &inner, free);
+            }
+        }
+        Decl::PatBind { pat, rhs, .. } => {
+            pat_free_vars(pat, bound, free);
+            rhs_free_vars(rhs, bound, free);
+        }
+        Decl::Many(ds) => {
+            for sub in ds {
+                decl_free_vars(sub, bound, free);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rhs_free_vars(rhs: &Rhs, bound: &std::collections::HashSet<String>, free: &mut std::collections::HashSet<String>) {
+    let mut inner = bound.clone();
+    if !rhs.wheres.is_empty() {
+        let dummy = Stmt::Let { decls: rhs.wheres.clone(), loc: Loc::default() };
+        for v in stmt_binders(&[dummy]) {
+            inner.insert(v);
+        }
+        for d in &rhs.wheres {
+            decl_free_vars(d, &inner, free);
+        }
+    }
+    match &rhs.body {
+        Body::Plain(e) => expr_free_vars(e, &inner, free),
+        Body::Guarded(gs) => {
+            for (gstmts, e) in gs {
+                let mut gbound = inner.clone();
+                for gs in gstmts {
+                    stmt_free_vars(gs, &mut gbound, free);
+                    for v in stmt_binders(std::slice::from_ref(gs)) {
+                        gbound.insert(v);
+                    }
+                }
+                expr_free_vars(e, &gbound, free);
+            }
+        }
+    }
+}
+
+fn pat_free_vars(p: &Pat, bound: &std::collections::HashSet<String>, free: &mut std::collections::HashSet<String>) {
+    match p {
+        Pat::View(e, inner, _) => {
+            expr_free_vars(e, bound, free);
+            pat_free_vars(inner, bound, free);
+        }
+        Pat::Splice(e, _) => expr_free_vars(e, bound, free),
+        Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) => {
+            for x in ps {
+                pat_free_vars(x, bound, free);
+            }
+        }
+        Pat::Rec { fields, .. } => {
+            for (_, mp) in fields {
+                if let Some(x) = mp {
+                    pat_free_vars(x, bound, free);
+                }
+            }
+        }
+        Pat::As(_, x, _) | Pat::Lazy(x, _) | Pat::Bang(x, _) | Pat::Sig(x, _, _) => {
+            pat_free_vars(x, bound, free);
+        }
+        Pat::OpChain(items, _) => {
+            for it in items {
+                if let PatOpItem::Operand(x) = it {
+                    pat_free_vars(x, bound, free);
+                }
+            }
+        }
+        Pat::Var(..) | Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::TyArg(..) => {}
+    }
+}
+
+fn expr_free_vars(e: &Expr, bound: &std::collections::HashSet<String>, free: &mut std::collections::HashSet<String>) {
+    let record_q = |q: &QName, bound: &std::collections::HashSet<String>, free: &mut std::collections::HashSet<String>| {
+        if q.qual.is_none() && !bound.contains(&q.name) {
+            free.insert(q.name.clone());
+        }
+    };
+    match e {
+        Expr::Var(q, _) => record_q(q, bound, free),
+        Expr::Con(..) | Expr::Lit(..) | Expr::IPVar(..) | Expr::Wild(_) | Expr::NameQuote(..) | Expr::QuoteType(..) => {}
+        Expr::App(f, a) => {
+            expr_free_vars(f, bound, free);
+            expr_free_vars(a, bound, free);
+        }
+        Expr::TyApp(f, _, _) | Expr::Sig(f, _, _) | Expr::AsPat(_, f, _) | Expr::LazyPat(f, _) | Expr::BangPat(f, _) | Expr::Splice(_, f, _) => {
+            expr_free_vars(f, bound, free);
+        }
+        Expr::OpChain(items, _) => {
+            for it in items {
+                match it {
+                    OpItem::Operand(x) => expr_free_vars(x, bound, free),
+                    OpItem::Op(q, _) => record_q(q, bound, free),
+                    OpItem::Neg(_) => {}
+                }
+            }
+        }
+        Expr::ViewPat(a, b, _) => {
+            expr_free_vars(a, bound, free);
+            expr_free_vars(b, bound, free);
+        }
+        Expr::Lam(ps, body, _) => {
+            let mut inner = bound.clone();
+            for p in ps {
+                pat_free_vars(p, &inner, free);
+                for (v, _) in crate::rename::pat_vars(p) {
+                    inner.insert(v);
+                }
+            }
+            expr_free_vars(body, &inner, free);
+        }
+        Expr::Let(ds, body, _) => {
+            let mut inner = bound.clone();
+            let dummy = Stmt::Let { decls: ds.clone(), loc: Loc::default() };
+            for v in stmt_binders(&[dummy]) {
+                inner.insert(v);
+            }
+            for d in ds {
+                decl_free_vars(d, &inner, free);
+            }
+            expr_free_vars(body, &inner, free);
+        }
+        Expr::If(c, t, f, _) => {
+            expr_free_vars(c, bound, free);
+            expr_free_vars(t, bound, free);
+            expr_free_vars(f, bound, free);
+        }
+        Expr::MultiIf(gs, _) => {
+            for (gstmts, rhs) in gs {
+                let mut gbound = bound.clone();
+                for gs in gstmts {
+                    stmt_free_vars(gs, &mut gbound, free);
+                    for v in stmt_binders(std::slice::from_ref(gs)) {
+                        gbound.insert(v);
+                    }
+                }
+                expr_free_vars(rhs, &gbound, free);
+            }
+        }
+        Expr::Case(s, alts, _) => {
+            expr_free_vars(s, bound, free);
+            for a in alts {
+                let mut inner = bound.clone();
+                pat_free_vars(&a.pat, &inner, free);
+                for (v, _) in crate::rename::pat_vars(&a.pat) {
+                    inner.insert(v);
+                }
+                rhs_free_vars(&a.rhs, &inner, free);
+            }
+        }
+        Expr::LamCase(alts, _) => {
+            for a in alts {
+                let mut inner = bound.clone();
+                pat_free_vars(&a.pat, &inner, free);
+                for (v, _) in crate::rename::pat_vars(&a.pat) {
+                    inner.insert(v);
+                }
+                rhs_free_vars(&a.rhs, &inner, free);
+            }
+        }
+        Expr::Do(stmts, _) | Expr::QDo(_, stmts, _) => stmts_free_vars(stmts, bound, free),
+        Expr::Tuple(xs, _) => {
+            for x in xs.iter().flatten() {
+                expr_free_vars(x, bound, free);
+            }
+        }
+        Expr::List(xs, _) => {
+            for x in xs {
+                expr_free_vars(x, bound, free);
+            }
+        }
+        Expr::ArithSeq { from, then, to, .. } => {
+            expr_free_vars(from, bound, free);
+            if let Some(x) = then { expr_free_vars(x, bound, free); }
+            if let Some(x) = to { expr_free_vars(x, bound, free); }
+        }
+        Expr::ListComp(body, branches, _) => {
+            let mut inner = bound.clone();
+            for b in branches {
+                let mut bbound = bound.clone();
+                for s in b {
+                    stmt_free_vars(s, &mut bbound, free);
+                    for v in stmt_binders(std::slice::from_ref(s)) {
+                        bbound.insert(v.clone());
+                        inner.insert(v);
+                    }
+                }
+            }
+            expr_free_vars(body, &inner, free);
+        }
+        Expr::LeftSection(x, op, _) | Expr::RightSection(op, x, _) => {
+            expr_free_vars(x, bound, free);
+            record_q(op, bound, free);
+        }
+        Expr::RecCon { fields, .. } => {
+            for (f, mv) in fields {
+                match mv {
+                    Some(v) => expr_free_vars(v, bound, free),
+                    None => record_q(&QName::unqual(f.name.clone()), bound, free),
+                }
+            }
+        }
+        Expr::RecUpd(r, fields, _) => {
+            expr_free_vars(r, bound, free);
+            for (f, mv) in fields {
+                match mv {
+                    Some(v) => expr_free_vars(v, bound, free),
+                    None => record_q(&QName::unqual(f.name.clone()), bound, free),
+                }
+            }
+        }
+        Expr::Quote(_, Some(x), _) => expr_free_vars(x, bound, free),
+        Expr::Quote(_, None, _) => {}
+        Expr::QuotePat(p, _) => pat_free_vars(p, bound, free),
+        Expr::QuoteDecls(ds, _) => {
+            for d in ds {
+                decl_free_vars(d, bound, free);
+            }
+        }
+    }
 }
 
 /// `rec { ss }` binds the variables of `ss` through a fixed point:

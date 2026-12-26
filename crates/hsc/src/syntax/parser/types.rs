@@ -464,23 +464,34 @@ impl Parser {
                 self.bump();
                 Ok(Type::Wild(loc))
             }
-            // A strictness or laziness mark on a field type (`!t`, `~t`); strictness is not recorded for GADT fields.
+            // A strictness or laziness mark on a GADT positional field type (`!t`, `~t`).
             Tok::VarSym(s) if s == "!" && self.real() => {
                 if self.in_type_data {
                     return self.err("Illegal strictness annotation in ‘type data’ declaration");
                 }
                 self.bump();
-                self.atype()
+                let t = self.atype()?;
+                if let Some(marks) = &mut self.gadt_strict_marks {
+                    marks.push((t.loc(), true));
+                }
+                Ok(t)
             }
             Tok::Res(ROp::Tilde) if self.real() => {
                 if self.in_type_data {
                     return self.err("Illegal laziness annotation in ‘type data’ declaration");
                 }
+                if self.in_newtype {
+                    return self.err("A newtype constructor must not have a strictness annotation");
+                }
                 if !self.exts.is_on("StrictData") {
                     return self.err("Lazy field annotations (~) require StrictData");
                 }
                 self.bump();
-                self.atype()
+                let t = self.atype()?;
+                if let Some(marks) = &mut self.gadt_strict_marks {
+                    marks.push((t.loc(), false));
+                }
+                Ok(t)
             }
             // ImplicitParams: `?x :: t` is the constraint `?x t`.
             Tok::VarSym(s) if s == "?" && self.real() && self.exts.is_on("ImplicitParams") => {
@@ -556,6 +567,41 @@ impl Parser {
             }
             Tok::Special('(') => {
                 self.bump();
+                // QuasiQuotes in type position: `expand_quasiquotes` expands `[qq|text|]`
+                // into `(hsc'quasiquote qq "text")`.
+                if matches!(self.tok(), Tok::VarId(v) if v == crate::th::QUASI_QUOTE) {
+                    self.bump();
+                    let quoter_loc = self.loc();
+                    let quoter = match self.tok().clone() {
+                        Tok::VarId(v) => {
+                            self.bump();
+                            Expr::Var(QName::unqual(v), quoter_loc)
+                        }
+                        Tok::QVarId(q, v) => {
+                            self.bump();
+                            Expr::Var(QName { qual: Some(q), name: v }, quoter_loc)
+                        }
+                        _ => return self.unexpected(),
+                    };
+                    let text_loc = self.loc();
+                    let text = match self.tok().clone() {
+                        Tok::Str(s) => {
+                            self.bump();
+                            Expr::Lit(Lit::Str(s), text_loc)
+                        }
+                        _ => return self.unexpected(),
+                    };
+                    self.expect_special(')')?;
+                    let quote_type = Expr::Var(
+                        QName { qual: Some("%G:GHC.Internal.TH.Quote".into()), name: "quoteType".into() },
+                        loc,
+                    );
+                    let body = Expr::App(
+                        Box::new(Expr::App(Box::new(quote_type), Box::new(quoter))),
+                        Box::new(text),
+                    );
+                    return Ok(Type::Splice(Box::new(body), loc));
+                }
                 // UnboxedTuples: `(##)` is the unboxed unit type, lexed as one symbol. Without
                 // UnboxedTuples/UnboxedSums, `(##)` is the type operator `##` in parentheses.
                 if self.at_varsym("##") && *self.peek_raw(1) == Tok::Special(')') {

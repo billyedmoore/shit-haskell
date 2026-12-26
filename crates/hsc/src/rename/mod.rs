@@ -935,6 +935,22 @@ impl<'a> Renamer<'a> {
             no_selectors,
             trust,
         };
+        let mut visible_cons = std::collections::HashSet::new();
+        for e in self.vals.values().flatten().chain(self.qvals.values().flatten()) {
+            if e.kind == EntKind::Con {
+                visible_cons.insert(format!("{}.{}", e.global.module, e.global.name));
+            }
+        }
+        for e in &self.own {
+            if e.kind == EntKind::Con {
+                visible_cons.insert(format!("{}.{}", e.global.module, e.global.name));
+            }
+            for sub in &e.subs {
+                if sub.kind == EntKind::Con {
+                    visible_cons.insert(format!("{}.{}", sub.global.module, sub.global.name));
+                }
+            }
+        }
         let module = Module {
             name: m.name,
             exports: m.exports,
@@ -948,6 +964,7 @@ impl<'a> Renamer<'a> {
             rules: Vec::new(),
             has_rules: m.has_rules,
             inlines: Vec::new(),
+            visible_cons: Some(visible_cons),
         };
         Ok((module, iface, warnings))
     }
@@ -3922,7 +3939,9 @@ impl<'a> Renamer<'a> {
                         let arg = match value {
                             Some(Some(x)) => self.expr(x)?,
                             Some(None) => self.expr(Expr::Var(QName::unqual(occ.clone()), loc))?,
-                            None if dotdot => self.expr(Expr::Var(QName::unqual(occ.clone()), loc))?,
+                            None if dotdot && self.lookup_local(&occ).is_some() => {
+                                self.expr(Expr::Var(QName::unqual(occ.clone()), loc))?
+                            }
                             None => self.expr(Expr::App(
                                 Box::new(Expr::Var(QName { qual: Some("%Base".into()), name: "error".into() }, loc)),
                                 Box::new(Expr::Lit(Lit::Str(format!("Missing field in record construction {occ}")), loc)),
@@ -3947,7 +3966,7 @@ impl<'a> Renamer<'a> {
                 if dotdot {
                     for f in &entity.fields {
                         let label = iface::field_label(f).to_string();
-                        if !given.contains(&label) {
+                        if !given.contains(&label) && self.lookup_local(&label).is_some() {
                             if self.unused.is_some() {
                                 let used_qual =
                                     if self.unused.as_ref().is_some_and(|u| u.warn_imports) {
