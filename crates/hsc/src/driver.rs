@@ -2246,7 +2246,7 @@ impl Driver {
             let mut sex = exts.clone();
             sex.safe_mode = crate::syntax::extensions::SafeMode::None;
             self.compile_module(smod, sex, path, None, None)?;
-            let pre = self.reify_values(&m.name, exts, path, first)?;
+            let pre = self.reify_values(&m.name, true, &bodies, &m.imports, &bind_names, exts, path, first)?;
             let pre_io = pre.as_ref().map(|p| format!("{p}IO"));
             match crate::th::run_decl_splices(&self.binds, &|b| self.program_c_code(b, &[]), &m.name, locs.clone(), pre, q_in.clone()) {
                 Err(e) if e == crate::th::SPLICE_BUDGET => {
@@ -2374,27 +2374,120 @@ impl Driver {
     /// Compiles the module that gives `reify` the types of the values of `module` checked so far
     /// (the declarations before its splices), answering the binding that sets them; the caller
     /// drops the module's bindings with the splice module's.
-    fn reify_values(&mut self, module: &str, exts: &Extensions, path: &Path, loc: crate::syntax::ast::Loc) -> Result<Option<String>, String> {
-        let prefix = format!("{module}.");
-        let mut values: Vec<(String, crate::tc::types::Scheme)> = self
-            .checker
-            .env
-            .values
-            .iter()
-            .filter_map(|(k, s)| {
-                let occ = k.strip_prefix(&prefix)?;
-                let plain = occ.starts_with(|c: char| c.is_lowercase() || c == '_') && occ.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '\'');
-                (plain && !occ.starts_with("hsc'")).then(|| (occ.to_string(), s.clone()))
-            })
-            .collect();
+    fn reify_values(
+        &mut self,
+        module: &str,
+        include_own: bool,
+        bodies: &[&crate::syntax::ast::Expr],
+        imports: &[crate::syntax::ast::Import],
+        bind_names: &[(bool, String, String)],
+        exts: &Extensions,
+        path: &Path,
+        loc: crate::syntax::ast::Loc,
+    ) -> Result<Option<String>, String> {
+        let mut values: Vec<(String, String, crate::tc::types::Scheme)> = Vec::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut push_val = |def_mod: &str, occ: &str, s: &crate::tc::types::Scheme| {
+            if occ.starts_with("hsc'") || occ.starts_with('$') {
+                return;
+            }
+            let key = (def_mod.to_string(), occ.to_string());
+            if seen.insert(key.clone()) {
+                values.push((key.0, key.1, s.clone()));
+            }
+        };
+        if include_own {
+            let prefix = format!("{module}.");
+            for (k, s) in &self.checker.env.values {
+                if let Some(occ) = k.strip_prefix(&prefix) {
+                    let plain = occ.starts_with(|c: char| c.is_lowercase() || c == '_')
+                        && occ.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '\'');
+                    if plain {
+                        push_val(module, occ, s);
+                    }
+                }
+            }
+        }
+        // Collect cross-module values referenced via quoted names ('foo), embedded TH names in
+        // splice helpers (mkNameG_v / NameG VarName / lookupValueName), or string literals.
+        let mut wants: Vec<(Option<String>, String)> = Vec::new();
+        for (is_tc, m, o) in bind_names {
+            if !*is_tc {
+                wants.push(((!m.is_empty()).then(|| m.clone()), o.clone()));
+            }
+        }
+        for q in crate::th::quoted_values(bodies) {
+            let qual = q.qual.as_deref().map(|m| m.trim_start_matches("%G:").to_string());
+            wants.push((qual, q.name));
+        }
+        for s in crate::th::splice_string_lits(bodies) {
+            let (qual, occ) = match s.rfind('.') {
+                Some(i) if i > 0 && s[..i].chars().next().is_some_and(char::is_uppercase) && i + 1 < s.len() => {
+                    (Some(s[..i].to_string()), &s[i + 1..])
+                }
+                _ => (None, s.as_str()),
+            };
+            if occ.starts_with(|c: char| c.is_lowercase() || c == '_') {
+                wants.push((qual, occ.to_string()));
+            }
+        }
+        for (qual, occ) in wants {
+            if let Some(m) = qual {
+                let full = format!("{m}.{occ}");
+                if let Some(s) = self.checker.env.values.get(&full) {
+                    push_val(&m, &occ, s);
+                } else if let Some(iface) = self.ifaces.get(&m) {
+                    for e in &iface.exports {
+                        if e.kind.is_value() && e.occ() == occ {
+                            let gfull = format!("{}.{}", e.global.module, e.global.name);
+                            if let Some(s) = self.checker.env.values.get(&gfull) {
+                                push_val(&e.global.module, &e.global.name, s);
+                            }
+                        }
+                    }
+                }
+                // Also resolve through import aliases (e.g. `import Foo as F` -> `F.bar`).
+                for imp in imports {
+                    let alias = imp.alias.as_deref().unwrap_or(imp.module.as_str());
+                    if alias == m {
+                        if let Some(iface) = self.ifaces.get(&imp.module) {
+                            for e in &iface.exports {
+                                if e.kind.is_value() && e.occ() == occ {
+                                    let gfull = format!("{}.{}", e.global.module, e.global.name);
+                                    if let Some(s) = self.checker.env.values.get(&gfull) {
+                                        push_val(&e.global.module, &e.global.name, s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for imp in imports {
+                    if imp.qualified {
+                        continue;
+                    }
+                    if let Some(iface) = self.ifaces.get(&imp.module) {
+                        for e in &iface.exports {
+                            if e.kind.is_value() && e.occ() == occ {
+                                let gfull = format!("{}.{}", e.global.module, e.global.name);
+                                if let Some(s) = self.checker.env.values.get(&gfull) {
+                                    push_val(&e.global.module, &e.global.name, s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if values.is_empty() {
             return Ok(None);
         }
-        values.sort_by(|a, b| a.0.cmp(&b.0));
+        values.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let name = format!("HscReifyValues{}", COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        let refs: Vec<(String, &crate::tc::types::Scheme)> = values.iter().map(|(n, s)| (n.clone(), s)).collect();
-        let vm = crate::th::reify_values_module(&refs, module, &name, loc);
+        let refs: Vec<(String, String, &crate::tc::types::Scheme)> = values.iter().map(|(m, n, s)| (m.clone(), n.clone(), s)).collect();
+        let vm = crate::th::reify_values_module(&refs, &name, loc);
         let mut exts = exts.clone();
         exts.safe_mode = crate::syntax::extensions::SafeMode::None;
         exts.apply("NoImplicitPrelude")?;
@@ -2654,7 +2747,7 @@ impl Driver {
             }
             match c {
                 Core::Con(n, _) | Core::Var(n) if n.ends_with(".TcClsName") => Some(true),
-                Core::Con(n, _) | Core::Var(n) if n.ends_with(".DataName") => Some(false),
+                Core::Con(n, _) | Core::Var(n) if n.ends_with(".DataName") || n.ends_with(".VarName") => Some(false),
                 Core::Var(v) => locals
                     .get(v.as_str())
                     .or_else(|| binds.get(v.as_str()))
@@ -2784,7 +2877,7 @@ impl Driver {
                 Core::App(..) => {
                     let (head, args) = split_core_apps(c);
                     if let Core::Var(f) = head {
-                        if args.len() == 3 && (f.ends_with(".mkNameG_tc") || f.ends_with(".mkNameG_d")) {
+                        if args.len() == 3 && (f.ends_with(".mkNameG_tc") || f.ends_with(".mkNameG_d") || f.ends_with(".mkNameG_v")) {
                             if let (Some(m), Some(o)) = (
                                 core_str(args[1], locals, binds, 0),
                                 core_str(args[2], locals, binds, 0),
@@ -3559,7 +3652,7 @@ impl Driver {
             let compiled = self.compile_module(smod, sex, path, None, None);
             self.host_quote_scope = prev_host_scope;
             compiled?;
-            let pre = if own { self.reify_values(&m.name, exts, path, first)? } else { None };
+            let pre = self.reify_values(&m.name, own, &bodies, &m.imports, &bind_names, exts, path, first)?;
             if timing {
                 eprintln!("splices compiled: {:?}", t0.elapsed());
             }

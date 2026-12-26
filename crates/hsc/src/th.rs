@@ -76,6 +76,8 @@ fn app(f: Expr, a: Expr) -> Expr {
 /// When `allow_th` is false (e.g. `QuasiQuotes` is on under `-XSafe` with `TemplateHaskell`
 /// disabled), only quasi-quotations are taken and raw TH splices are left for the renamer to reject.
 pub fn take_splices(m: &mut Module, allow_th: bool, record_fields: Option<&RecordFields>) -> Vec<Splice> {
+    let local_types = collect_local_type_names(&m.decls);
+    annotate_typed_splices_in_decls(&mut m.decls, &local_types);
     let mut out = Vec::new();
     let mut locals = Vec::new();
     walk_decls_with(&mut m.decls, &mut locals, record_fields, &mut |node, ls| match node {
@@ -84,6 +86,112 @@ pub fn take_splices(m: &mut Module, allow_th: bool, record_fields: Option<&Recor
         WalkNode::Type(t) => take_one_type(t, ls, record_fields, &mut out, allow_th),
     });
     out
+}
+
+fn collect_local_type_names(decls: &[Decl]) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    for d in decls {
+        match d {
+            Decl::Data(dd) => { names.insert(dd.name.clone()); }
+            Decl::TypeSyn { name, .. } | Decl::TypeFamily { name, .. } => { names.insert(name.clone()); }
+            Decl::Class(cd) => { names.insert(cd.name.clone()); }
+            Decl::Many(ds) => names.extend(collect_local_type_names(ds)),
+            _ => {}
+        }
+    }
+    names
+}
+
+fn type_is_closed_imported(ty: &Type, local_types: &std::collections::HashSet<String>) -> bool {
+    match ty {
+        Type::Var(..) | Type::Wild(_) | Type::Forall { .. } | Type::Qual(..) | Type::Splice(..) => false,
+        Type::Con(q, _) => q.qual.is_some() || !local_types.contains(&q.name),
+        Type::Lit(..) => true,
+        Type::App(a, b) | Type::Fun(a, b) | Type::Sig(a, b) => {
+            type_is_closed_imported(a, local_types) && type_is_closed_imported(b, local_types)
+        }
+        Type::MultFun(m, a, b) => {
+            type_is_closed_imported(m, local_types)
+                && type_is_closed_imported(a, local_types)
+                && type_is_closed_imported(b, local_types)
+        }
+        Type::List(e, _) => type_is_closed_imported(e, local_types),
+        Type::Tuple(ts, _) => ts.iter().all(|t| type_is_closed_imported(t, local_types)),
+        Type::OpChain(items, _) => items.iter().all(|it| match it {
+            TypeOpItem::Operand(x) => type_is_closed_imported(x, local_types),
+            TypeOpItem::Op(q, _) => q.qual.is_some() || !local_types.contains(&q.name),
+        }),
+    }
+}
+
+fn peel_fun_arrows<'a>(mut ty: &'a Type, mut n: usize) -> Option<&'a Type> {
+    while n > 0 {
+        match ty {
+            Type::Fun(_, r) | Type::MultFun(_, _, r) => {
+                ty = r;
+                n -= 1;
+            }
+            _ => return None,
+        }
+    }
+    Some(ty)
+}
+
+fn wrap_code_q_sig(inner: Expr, res_ty: Type, loc: Loc) -> Expr {
+    let code_con = Type::Con(
+        QName { qual: Some("%G:GHC.Internal.TH.Syntax".into()), name: "Code".into() },
+        loc,
+    );
+    let q_con = Type::Con(
+        QName { qual: Some("%G:GHC.Internal.TH.Syntax".into()), name: "Q".into() },
+        loc,
+    );
+    let code_q_ty = Type::App(Box::new(Type::App(Box::new(code_con), Box::new(q_con))), Box::new(res_ty));
+    Expr::Sig(Box::new(inner), code_q_ty, loc)
+}
+
+fn annotate_typed_splices_in_decls(decls: &mut [Decl], local_types: &std::collections::HashSet<String>) {
+    let mut sigs = std::collections::HashMap::new();
+    for d in decls.iter() {
+        if let Decl::Sig { names, ty, .. } = d {
+            for n in names {
+                sigs.insert(n.clone(), ty.clone());
+            }
+        }
+    }
+    for d in decls.iter_mut() {
+        match d {
+            Decl::Fun { name, clauses, .. } => {
+                let sig = sigs.get(name);
+                for c in clauses.iter_mut() {
+                    if let (Some(sig_ty), Body::Plain(Expr::Splice(true, body, sloc))) = (sig, &mut c.rhs.body) {
+                        if let Some(res_ty) = peel_fun_arrows(sig_ty, c.pats.len()) {
+                            if type_is_closed_imported(res_ty, local_types) {
+                                let loc = *sloc;
+                                let inner = std::mem::replace(body.as_mut(), Expr::Wild(loc));
+                                *body.as_mut() = wrap_code_q_sig(inner, res_ty.clone(), loc);
+                            }
+                        }
+                    }
+                    annotate_typed_splices_in_decls(&mut c.rhs.wheres, local_types);
+                }
+            }
+            Decl::PatBind { pat, rhs, .. } => {
+                if let (Pat::Var(name, _), Body::Plain(Expr::Splice(true, body, sloc))) = (pat, &mut rhs.body) {
+                    if let Some(sig_ty) = sigs.get(name) {
+                        if type_is_closed_imported(sig_ty, local_types) {
+                            let loc = *sloc;
+                            let inner = std::mem::replace(body.as_mut(), Expr::Wild(loc));
+                            *body.as_mut() = wrap_code_q_sig(inner, sig_ty.clone(), loc);
+                        }
+                    }
+                }
+                annotate_typed_splices_in_decls(&mut rhs.wheres, local_types);
+            }
+            Decl::Many(ds) => annotate_typed_splices_in_decls(ds, local_types),
+            _ => {}
+        }
+    }
 }
 
 fn take_one_expr(
@@ -4174,14 +4282,14 @@ impl Reify {
     }
 }
 
-pub fn reify_values_module(values: &[(String, &crate::tc::types::Scheme)], module: &str, name: &str, loc: Loc) -> Module {
+pub fn reify_values_module(values: &[(String, String, &crate::tc::types::Scheme)], name: &str, loc: Loc) -> Module {
     let mut entries = Vec::new();
-    for (occ, scheme) in values {
-        let r = Reify { loc, module: module.to_string(), renamed: true };
+    for (def_mod, occ, scheme) in values {
+        let r = Reify { loc, module: def_mod.clone(), renamed: true };
         let ty = r.scheme(scheme);
         let nothing = Expr::Con(QName { qual: Some("%G:GHC.Internal.Maybe".into()), name: "Nothing".into() }, loc);
         let info = app(app(app(r.syn("VarI"), r.own(false, occ)), ty), nothing);
-        entries.push(Expr::Tuple(vec![Some(r.str(module)), Some(r.str(occ)), Some(info)], loc));
+        entries.push(Expr::Tuple(vec![Some(r.str(def_mod)), Some(r.str(occ)), Some(info)], loc));
     }
     let set = app(
         app(th_var("GHC.Internal.IORef", "writeIORef", loc), th_var("GHC.Internal.TH.Syntax", "hscReifyValues", loc)),
