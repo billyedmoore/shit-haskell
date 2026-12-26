@@ -5815,6 +5815,33 @@ impl UlcaEnv {
         }
     }
 
+    fn bind_case_con(
+        &mut self,
+        binder: &str,
+        con: &str,
+        xs: &[String],
+    ) -> Option<Option<(u32, String, Vec<KcaAtom>)>> {
+        if kca_is_dict_con(con) || xs.is_empty() || xs.len() > 6 || xs.iter().any(|x| x == binder) {
+            return None;
+        }
+        let atoms = xs.iter().map(|x| KcaAtom::Var(x.clone(), self.ver(x))).collect();
+        let bv = self.ver(binder);
+        Some(self.local_cons.insert(binder.to_string(), (bv, con.to_string(), atoms)))
+    }
+
+    fn restore_local_con(&mut self, name: &str, prev: Option<Option<(u32, String, Vec<KcaAtom>)>>) {
+        if let Some(slot) = prev {
+            match slot {
+                Some(c) => {
+                    self.local_cons.insert(name.to_string(), c);
+                }
+                None => {
+                    self.local_cons.remove(name);
+                }
+            }
+        }
+    }
+
     fn resolve_local_con(&self, name: &str) -> Option<(&str, &[KcaAtom])> {
         let (v, con, atoms) = self.local_cons.get(name)?;
         if *v != self.ver(name) {
@@ -5951,9 +5978,11 @@ impl UlcaScan<'_> {
                 let saved_b = env.push(binder);
                 for alt in alts {
                     match alt {
-                        Alt::Con(_, xs, b) => {
+                        Alt::Con(con, xs, b) => {
                             let saved_xs: Vec<_> = xs.iter().map(|x| (x.as_str(), env.push(x))).collect();
+                            let prev_bc = env.bind_case_con(binder, con, xs);
                             self.scan(b, env, in_self);
+                            env.restore_local_con(binder, prev_bc);
                             for (x, sv) in saved_xs.into_iter().rev() {
                                 env.pop(x, sv);
                             }
@@ -6091,10 +6120,13 @@ fn ulca_rewrite(
             let saved_b = env.push(&b_owned);
             for alt in alts {
                 match alt {
-                    Alt::Con(_, xs, b) => {
+                    Alt::Con(con, xs, b) => {
+                        let con_owned = con.clone();
                         let xs_owned = xs.clone();
                         let saved_xs: Vec<_> = xs_owned.iter().map(|x| env.push(x)).collect();
+                        let prev_bc = env.bind_case_con(&b_owned, &con_owned, &xs_owned);
                         ulca_rewrite(b, fname, f_ver, p_vers, plan, env, in_self);
+                        env.restore_local_con(&b_owned, prev_bc);
                         for (x, sv) in xs_owned.iter().zip(saved_xs).rev() {
                             env.pop(x, sv);
                         }
@@ -6128,7 +6160,7 @@ fn try_unpack_local_loop(
         params.push(p.clone());
         cur = inner;
     }
-    if params.is_empty() || params.len() > MAX_LOOP_PARAMS || !kca_mentions_var(cur, fname) {
+    if params.is_empty() || params.len() > MAX_LOOP_PARAMS {
         return false;
     }
     let mut distinct = HashSet::default();
@@ -6290,10 +6322,13 @@ fn ulca_walk(e: &mut Core, env: &mut UlcaEnv, next_id: &mut u64, id_limit: u64, 
             let saved_b = env.push(&b_owned);
             for alt in alts {
                 match alt {
-                    Alt::Con(_, xs, b) => {
+                    Alt::Con(con, xs, b) => {
+                        let con_owned = con.clone();
                         let xs_owned = xs.clone();
                         let saved_xs: Vec<_> = xs_owned.iter().map(|x| env.push(x)).collect();
+                        let prev_bc = env.bind_case_con(&b_owned, &con_owned, &xs_owned);
                         ulca_walk(b, env, next_id, id_limit, changed);
+                        env.restore_local_con(&b_owned, prev_bc);
                         for (x, sv) in xs_owned.iter().zip(saved_xs).rev() {
                             env.pop(x, sv);
                         }
@@ -7963,6 +7998,77 @@ mod int_checks_tests {
         assert!(
             changed.is_empty(),
             "byteArrayContents# scrutinee must NOT be peeled, got {changed:?}"
+        );
+    }
+
+    #[test]
+    fn unpack_local_loop_con_args_unpacks_nonrec_join_point_tuple() {
+        // let jp = \s r -> case r of Builtin.(,,) a b c -> a +# b +# c
+        // in case x of
+        //      1# -> jp s0 (Builtin.(,,) 1# 2# 3#)
+        //      _  -> case y as yr of Builtin.(,,) d e f -> jp s0 yr
+        let jp_rhs = Core::Lam(
+            "s".into(),
+            Box::new(Core::Lam(
+                "r".into(),
+                Box::new(Core::Case(
+                    Box::new(var("r")),
+                    "rb".into(),
+                    vec![Alt::Con(
+                        "Builtin.(,,)".into(),
+                        vec!["a".into(), "b".into(), "c".into()],
+                        Core::Prim(
+                            "+#".into(),
+                            vec![Core::Prim("+#".into(), vec![var("a"), var("b")]), var("c")],
+                        ),
+                    )],
+                )),
+            )),
+        );
+        let let_body = Core::Case(
+            Box::new(var("x")),
+            "xb".into(),
+            vec![
+                Alt::Lit(
+                    Lit::Int(1),
+                    app(
+                        app(var("jp"), var("s0")),
+                        Core::Con(
+                            "Builtin.(,,)".into(),
+                            vec![Core::Lit(Lit::Int(1)), Core::Lit(Lit::Int(2)), Core::Lit(Lit::Int(3))],
+                        ),
+                    ),
+                ),
+                Alt::Default(Core::Case(
+                    Box::new(var("y")),
+                    "yr".into(),
+                    vec![Alt::Con(
+                        "Builtin.(,,)".into(),
+                        vec!["d".into(), "e".into(), "f".into()],
+                        app(app(var("jp"), var("s0")), var("yr")),
+                    )],
+                )),
+            ],
+        );
+        let mut binds = vec![TopBind {
+            name: "T.joinUnpack".into(),
+            body: Core::Lam(
+                "x".into(),
+                Box::new(Core::Lam(
+                    "y".into(),
+                    Box::new(Core::Lam(
+                        "s0".into(),
+                        Box::new(Core::Let(vec![("jp".into(), jp_rhs)], Box::new(let_body))),
+                    )),
+                )),
+            ),
+        }];
+        let changed = unpack_local_loop_con_args(&mut binds, 0);
+        assert!(changed.contains("T.joinUnpack"), "expected non-recursive join point to unpack");
+        let printed = crate::core::pretty::show(&binds[0].body);
+        assert!(
+            !printed.contains("Builtin.(,,) 1# 2# 3#"),
+            "call-site tuple construction should be eliminated:\n{printed}"
         );
     }
 }

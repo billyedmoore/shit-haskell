@@ -767,7 +767,7 @@ pub fn save_split(meta_path: &std::path::Path, meta: &mut EntryMeta, binds: &[To
     }
 }
 
-const CORE_OPT_MAGIC: &str = "hsc-core-opt 16";
+const CORE_OPT_MAGIC: &str = "hsc-core-opt 17";
 
 /// Directory for cached pre-simplified package Core snapshots, or `None` when caching is disabled.
 pub fn core_opt_dir() -> Option<std::path::PathBuf> {

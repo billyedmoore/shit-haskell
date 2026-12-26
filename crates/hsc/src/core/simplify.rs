@@ -870,7 +870,7 @@ fn simplify_after_pass1(
             None,
         );
     } else {
-        pass_full(binds, 0, rules, strict_cons, whole_program);
+        pass_full(binds, 0, rules, strict_cons, whole_program || pkg_cache_mode);
     }
     rec_graph.invalidate();
     step("pass0", binds, t0);
@@ -12237,6 +12237,178 @@ impl Simp<'_> {
                     self.expr(c);
                     return;
                 }
+                // If `case (case ... of ...) of binder -> body` has a scrutinee whose every
+                // non-bottom branch produces the same constructor `Con a1..ak` and `body`
+                // scrutinizes `binder` against `Con`, rewrite the default alternative to
+                // `Con f1..fk -> body` so `local_known[binder]` reduces inner matches and
+                // case-of-case eliminates the constructor allocation.
+                let uniform_unpack = if let Core::Case(s, binder, alts) = &*c {
+                    if let (Core::Case(..), [Alt::Default(body)]) = (&**s, &alts[..]) {
+                        if !binder.is_empty() && binder != "_" {
+                        fn uniform_result_con<'a>(
+                            e: &'a Core,
+                            env: &'a GlobalEnv<'_>,
+                            local_known: &'a HashMap<String, (String, Vec<Core>)>,
+                            shadowed: &mut Vec<&'a str>,
+                            depth: usize,
+                        ) -> Option<Option<(&'a str, usize)>> {
+                            if depth > 12 {
+                                return None;
+                            }
+                            if is_bottom_expr_with(e, env) {
+                                return Some(None);
+                            }
+                            match e {
+                                Core::Con(k, args) => Some(Some((k.as_str(), args.len()))),
+                                Core::Var(v) => {
+                                    if shadowed.contains(&v.as_str()) {
+                                        return None;
+                                    }
+                                    if let Some((k, args)) = local_known.get(v.as_str()) {
+                                        Some(Some((k.as_str(), args.len())))
+                                    } else {
+                                        env.known(v.as_str()).map(|(k, args)| Some((k, args.len())))
+                                    }
+                                }
+                                Core::Let(bs, b) => {
+                                    let mark = shadowed.len();
+                                    for (n, _) in bs {
+                                        shadowed.push(n.as_str());
+                                    }
+                                    let res = uniform_result_con(b, env, local_known, shadowed, depth + 1);
+                                    shadowed.truncate(mark);
+                                    res
+                                }
+                                Core::Case(_, cb, ialts) => {
+                                    if ialts.is_empty() {
+                                        return None;
+                                    }
+                                    let mark = shadowed.len();
+                                    shadowed.push(cb.as_str());
+                                    let mut merged: Option<(&'a str, usize)> = None;
+                                    for a in ialts {
+                                        let amark = shadowed.len();
+                                        let ab = match a {
+                                            Alt::Con(_, vs, b) => {
+                                                for v in vs {
+                                                    shadowed.push(v.as_str());
+                                                }
+                                                b
+                                            }
+                                            Alt::Lit(_, b) | Alt::Default(b) => b,
+                                        };
+                                        let r = uniform_result_con(ab, env, local_known, shadowed, depth + 1);
+                                        shadowed.truncate(amark);
+                                        match r {
+                                            None => {
+                                                shadowed.truncate(mark);
+                                                return None;
+                                            }
+                                            Some(None) => {}
+                                            Some(Some(cur)) => match merged {
+                                                None => merged = Some(cur),
+                                                Some(prev) if prev == cur => {}
+                                                Some(_) => {
+                                                    shadowed.truncate(mark);
+                                                    return None;
+                                                }
+                                            },
+                                        }
+                                    }
+                                    shadowed.truncate(mark);
+                                    Some(merged)
+                                }
+                                _ => None,
+                            }
+                        }
+                        fn scrutinizes_var_with_con(
+                            e: &Core,
+                            var: &str,
+                            con: &str,
+                            arity: usize,
+                            fuel: &mut usize,
+                        ) -> bool {
+                            if *fuel == 0 {
+                                return false;
+                            }
+                            *fuel -= 1;
+                            match e {
+                                Core::Var(_) | Core::Lit(_) | Core::Fail(_) => false,
+                                Core::App(f, a) => {
+                                    scrutinizes_var_with_con(f, var, con, arity, fuel)
+                                        || scrutinizes_var_with_con(a, var, con, arity, fuel)
+                                }
+                                Core::Lam(x, b) => x != var && scrutinizes_var_with_con(b, var, con, arity, fuel),
+                                Core::Let(bs, b) => {
+                                    !bs.iter().any(|(n, _)| n == var)
+                                        && (bs.iter().any(|(_, r)| scrutinizes_var_with_con(r, var, con, arity, fuel))
+                                            || scrutinizes_var_with_con(b, var, con, arity, fuel))
+                                }
+                                Core::Case(scrut, cb, ialts) => {
+                                    if matches!(&**scrut, Core::Var(v) if v == var)
+                                        && ialts
+                                            .iter()
+                                            .any(|a| matches!(a, Alt::Con(k, vs, _) if k == con && vs.len() == arity))
+                                    {
+                                        return true;
+                                    }
+                                    if scrutinizes_var_with_con(scrut, var, con, arity, fuel) {
+                                        return true;
+                                    }
+                                    cb != var
+                                        && ialts.iter().any(|a| match a {
+                                            Alt::Con(_, vs, b) => {
+                                                !vs.iter().any(|v| v == var)
+                                                    && scrutinizes_var_with_con(b, var, con, arity, fuel)
+                                            }
+                                            Alt::Lit(_, b) | Alt::Default(b) => {
+                                                scrutinizes_var_with_con(b, var, con, arity, fuel)
+                                            }
+                                        })
+                                }
+                                Core::Con(_, args) | Core::Prim(_, args) => {
+                                    args.iter().any(|a| scrutinizes_var_with_con(a, var, con, arity, fuel))
+                                }
+                            }
+                        }
+                        let mut shadowed = Vec::new();
+                        let uniform = uniform_result_con(s, self.env, &self.local_known, &mut shadowed, 0)
+                            .flatten()
+                            .filter(|&(_, arity)| (1..=6).contains(&arity))
+                            .map(|(k, arity)| (k.to_string(), arity));
+                        if let Some((con_name, arity)) = uniform {
+                            let mut fuel = 2048;
+                            if scrutinizes_var_with_con(body, binder, &con_name, arity, &mut fuel) {
+                                Some((con_name, arity))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((con_name, arity)) = uniform_unpack {
+                    let fresh_fs: Vec<String> = (0..arity)
+                        .map(|_| {
+                            *self.fresh += 1;
+                            format!("uc~{}", self.fresh)
+                        })
+                        .collect();
+                    let Core::Case(_, _, alts) = c else { unreachable!() };
+                    let Alt::Default(body) = alts.pop().unwrap() else { unreachable!() };
+                    alts.push(Alt::Con(con_name, fresh_fs, body));
+                    self.changed = true;
+                    self.expr(c);
+                    return;
+                }
                 // Case of a case with several alternatives, the outer one small with a single
                 // default alternative: a copy of it at each result of the inner one.
                 if self.push_small_case(c) {
@@ -14805,7 +14977,48 @@ impl Simp<'_> {
                 // An active INLINE pragma uses the source arity plus evidence. Earlier phases may have
                 // exposed more lambdas, as in parserBind, but a call must still supply the original args.
                 let undersaturated = match self.rules.inlines.get(target) {
-                    Some(&(true, act, original)) if act.active(self.phase) => n < original,
+                    Some(&(true, act, original)) if act.active(self.phase) => {
+                        if n < original {
+                            // Allow partial-application inlining of an active INLINE pragma at an
+                            // outermost call (`!self.in_app_head`) when no active rewrite rule
+                            // competes on `target`, the body is bounded, and at least one supplied
+                            // argument specializes a known dictionary or applied function parameter
+                            // (e.g. `fillGenerate $fUnboxDouble (\i -> ...)` passed to a worker).
+                            let can_specialize_partial = !self.in_app_head
+                                && !self
+                                    .rules
+                                    .by_head
+                                    .get(target)
+                                    .is_some_and(|rs| rs.iter().any(|r| r.active(self.phase)))
+                                && size(body, 2 * self.tune.inline_pragma_size + 1)
+                                    <= 2 * self.tune.inline_pragma_size
+                                && {
+                                    let args = collect_args(c, n);
+                                    let (ps, inner) = params(body);
+                                    args.iter().enumerate().any(|(i, a)| {
+                                        let is_known_dict = match a {
+                                            Core::Con(k, _) => is_dict_con(k),
+                                            Core::Var(v) => {
+                                                self.local_known
+                                                    .get(v.as_str())
+                                                    .is_some_and(|(k, _)| is_dict_con(k))
+                                                    || self
+                                                        .env
+                                                        .known(v.as_str())
+                                                        .is_some_and(|(k, _)| is_dict_con(k))
+                                            }
+                                            _ => false,
+                                        };
+                                        is_known_dict
+                                            || (ps.get(i).is_some_and(|p| app_head_mentions(inner, p))
+                                                && self.is_interesting_fn_arg(a))
+                                    })
+                                };
+                            !can_specialize_partial
+                        } else {
+                            false
+                        }
+                    }
                     // Ordinary calls may be one short (eta expansion can add a parameter), or shorter
                     // still for a tiny body whose remaining lambda costs no more than the call.
                     _ => arity > n + 1 && size(body, TINY_PARTIAL + 1) > TINY_PARTIAL,
@@ -18176,6 +18389,89 @@ fn unique_binders<'a, G: GlobalLookup>(c: &'a Core, globals: &G, names: &mut Has
     }
 }
 
+/// Whether `jn` (with leading lambda arity `arity > 0`) is called at least once in `body` and
+/// exclusively in saturated tail position (through `Case` alternatives and `Let` bodies, never
+/// under a lambda, in a scrutinee, in a `Let` RHS, or as an argument).
+fn is_nonrec_join_point(jn: &str, arity: usize, body: &Core) -> bool {
+    fn no_mention(e: &Core, jn: &str, fuel: &mut usize) -> bool {
+        if *fuel == 0 {
+            return false;
+        }
+        *fuel -= 1;
+        match e {
+            Core::Var(v) => v != jn,
+            Core::Lit(_) | Core::Fail(_) => true,
+            Core::App(f, a) => no_mention(f, jn, fuel) && no_mention(a, jn, fuel),
+            Core::Lam(x, b) => x == jn || no_mention(b, jn, fuel),
+            Core::Let(bs, b) => {
+                bs.iter().any(|(n, _)| n == jn)
+                    || (bs.iter().all(|(_, r)| no_mention(r, jn, fuel)) && no_mention(b, jn, fuel))
+            }
+            Core::Case(s, cb, alts) => {
+                no_mention(s, jn, fuel)
+                    && (cb == jn
+                        || alts.iter().all(|a| match a {
+                            Alt::Con(_, vs, b) => vs.iter().any(|v| v == jn) || no_mention(b, jn, fuel),
+                            Alt::Lit(_, b) | Alt::Default(b) => no_mention(b, jn, fuel),
+                        }))
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => args.iter().all(|a| no_mention(a, jn, fuel)),
+        }
+    }
+
+    fn tail_only(e: &Core, jn: &str, arity: usize, saw_call: &mut bool, fuel: &mut usize) -> bool {
+        if *fuel == 0 {
+            return false;
+        }
+        *fuel -= 1;
+        match e {
+            Core::Var(v) => v != jn,
+            Core::Lit(_) | Core::Fail(_) => true,
+            Core::App(..) => {
+                let mut cur = e;
+                let mut args = Vec::new();
+                while let Core::App(f, a) = cur {
+                    args.push(a.as_ref());
+                    cur = f;
+                }
+                if matches!(cur, Core::Var(v) if v == jn) {
+                    if args.len() < arity {
+                        return false;
+                    }
+                    *saw_call = true;
+                    args.into_iter().all(|a| no_mention(a, jn, fuel))
+                } else {
+                    no_mention(cur, jn, fuel) && args.into_iter().all(|a| no_mention(a, jn, fuel))
+                }
+            }
+            Core::Lam(x, b) => x == jn || no_mention(b, jn, fuel),
+            Core::Let(bs, b) => {
+                if bs.iter().any(|(n, _)| n == jn) {
+                    return true;
+                }
+                bs.iter().all(|(_, r)| no_mention(r, jn, fuel)) && tail_only(b, jn, arity, saw_call, fuel)
+            }
+            Core::Case(s, cb, alts) => {
+                if !no_mention(s, jn, fuel) {
+                    return false;
+                }
+                if cb == jn {
+                    return true;
+                }
+                alts.iter().all(|a| match a {
+                    Alt::Con(_, vs, b) => vs.iter().any(|v| v == jn) || tail_only(b, jn, arity, saw_call, fuel),
+                    Alt::Lit(_, b) | Alt::Default(b) => tail_only(b, jn, arity, saw_call, fuel),
+                })
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => args.iter().all(|a| no_mention(a, jn, fuel)),
+        }
+    }
+
+    let mut saw_call = false;
+    let mut fuel = 4096;
+    tail_only(body, jn, arity, &mut saw_call, &mut fuel) && saw_call
+}
+
 /// Counts the uses of each let-bound local. `depth` maps a let-bound name in scope to the lambda
 /// depth of its binding, whether its own RHS is being walked (for `recursive`), and whether any
 /// RHS in its `Let` group is being walked (for `ext_count`, which detects dead recursive groups).
@@ -18204,13 +18500,34 @@ fn occurrences<'a>(
         }
         Core::Lam(_, b) => occurrences(b, lam + 1, depth, occ),
         Core::Let(bindings, body) => {
+            // A single non-recursive lambda binding called exclusively in saturated tail position
+            // of `body` (never under a lambda, in a scrutinee, in a let RHS, or as an argument) is
+            // entered at most once per evaluation of `body`. Walking its body at the enclosing
+            // `lam` depth allows outer single-use lets (e.g. `Ptr`/`Addr#` bindings) to inline
+            // directly into the join point instead of allocating thunks.
+            let nonrec_join_arity = if bindings.len() == 1 {
+                let (jn, jrhs) = &bindings[0];
+                let (arity, _) = lambdas(jrhs);
+                if arity > 0 && !mentions(jrhs, jn) && is_nonrec_join_point(jn, arity, body) {
+                    Some(arity)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             for (name, _) in bindings {
                 depth.insert(name.as_str(), (lam, false, true));
                 occ.entry(name.as_str()).or_default();
             }
             for (name, rhs) in bindings {
                 depth.insert(name.as_str(), (lam, true, true));
-                occurrences(rhs, lam, depth, occ);
+                if nonrec_join_arity.is_some() {
+                    let (_, jinner) = lambdas(rhs);
+                    occurrences(jinner, lam, depth, occ);
+                } else {
+                    occurrences(rhs, lam, depth, occ);
+                }
                 depth.insert(name.as_str(), (lam, false, true));
             }
             for (name, _) in bindings {
@@ -30180,6 +30497,185 @@ mod rule_tests {
         assert!(
             !mentions(&c.body, "T.unstream"),
             "Trigger::KnownCon should fire for case-bound Bundle with Case-wrapped field: {:?}",
+            c.body
+        );
+        assert_eq!(crate::core::lint::lint_program(&binds), Ok(()));
+    }
+
+    #[test]
+    fn uniform_con_default_case_unpacks_and_eliminates_inner_match() {
+        // `case (case x of { 0 -> Pair a b; 1 -> Pair c d; _ -> Fail }) of p -> case p of Pair u v -> u +# v`
+        // should unpack the outer default into `Pair` and eliminate the `Pair` allocation.
+        let inner_case = Core::Case(
+            Box::new(v("x")),
+            "sx".into(),
+            vec![
+                Alt::Lit(Lit::Int(0), Core::Con("T.Pair".into(), vec![v("a"), v("b")])),
+                Alt::Lit(Lit::Int(1), Core::Con("T.Pair".into(), vec![v("c"), v("d")])),
+                Alt::Default(Core::Fail("impossible".into())),
+            ],
+        );
+        // Make outer body slightly larger than PUSH_RESULTS/push_small_case so the uniform-con
+        // default unpack does the work even when `push_small_case` alone would hesitate.
+        let body = Core::Case(
+            Box::new(v("p")),
+            "p2".into(),
+            vec![Alt::Con(
+                "T.Pair".into(),
+                vec!["u".into(), "v".into()],
+                Core::Prim(
+                    "+#".into(),
+                    vec![
+                        Core::Prim("+#".into(), vec![v("u"), v("v")]),
+                        Core::Prim("*#".into(), vec![v("u"), v("v")]),
+                    ],
+                ),
+            )],
+        );
+        let f = TopBind {
+            name: "T.f".into(),
+            body: Core::Lam(
+                "x".into(),
+                Box::new(Core::Lam(
+                    "a".into(),
+                    Box::new(Core::Lam(
+                        "b".into(),
+                        Box::new(Core::Lam(
+                            "c".into(),
+                            Box::new(Core::Lam(
+                                "d".into(),
+                                Box::new(Core::Case(Box::new(inner_case), "p".into(), vec![Alt::Default(body)])),
+                            )),
+                        )),
+                    )),
+                )),
+            ),
+        };
+        let mut binds = vec![f];
+        simplify(&mut binds);
+        fn mentions_con(e: &Core, name: &str) -> bool {
+            match e {
+                Core::Con(k, args) => k == name || args.iter().any(|a| mentions_con(a, name)),
+                Core::App(f, a) => mentions_con(f, name) || mentions_con(a, name),
+                Core::Lam(_, b) => mentions_con(b, name),
+                Core::Let(bs, b) => bs.iter().any(|(_, r)| mentions_con(r, name)) || mentions_con(b, name),
+                Core::Case(s, _, alts) => {
+                    mentions_con(s, name)
+                        || alts.iter().any(|a| match a {
+                            Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => mentions_con(b, name),
+                        })
+                }
+                Core::Prim(_, args) => args.iter().any(|a| mentions_con(a, name)),
+                _ => false,
+            }
+        }
+        assert!(
+            !mentions_con(&binds[0].body, "T.Pair"),
+            "Expected T.Pair allocation to be eliminated via uniform-con unpack: {:?}",
+            binds[0].body
+        );
+        assert_eq!(crate::core::lint::lint_program(&binds), Ok(()));
+    }
+
+    #[test]
+    fn occurrences_preserves_lam_depth_for_nonrec_join_point_only() {
+        let app2 = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        // `let ptr = T.mk x in let j = \a -> T.use ptr a in case y of { 0 -> j 1; _ -> j 2 }`
+        // `ptr` is used once inside non-recursive tail-only join point `j` -> `under_lambda` must be false.
+        let join_expr = Core::Let(
+            vec![("ptr".into(), app2(v("T.mk"), v("x")))],
+            Box::new(Core::Let(
+                vec![("j".into(), Core::Lam("a".into(), Box::new(app2(app2(v("T.use"), v("ptr")), v("a")))))],
+                Box::new(Core::Case(
+                    Box::new(v("y")),
+                    "sy".into(),
+                    vec![
+                        Alt::Lit(Lit::Int(0), app2(v("j"), Core::Lit(Lit::Int(1)))),
+                        Alt::Default(app2(v("j"), Core::Lit(Lit::Int(2)))),
+                    ],
+                )),
+            )),
+        );
+        let mut depth = HashMap::default();
+        let mut occ = HashMap::default();
+        occurrences(&join_expr, 0, &mut depth, &mut occ);
+        let ptr_occ = occ.get("ptr").unwrap();
+        assert_eq!(ptr_occ.count, 1);
+        assert!(!ptr_occ.under_lambda, "ptr inside non-rec tail-only join point must not be under_lambda");
+
+        // Negative case: `j` called under a lambda -> NOT a join point -> `ptr` must be `under_lambda`.
+        let lam_expr = Core::Let(
+            vec![("ptr".into(), app2(v("T.mk"), v("x")))],
+            Box::new(Core::Let(
+                vec![("j".into(), Core::Lam("a".into(), Box::new(app2(app2(v("T.use"), v("ptr")), v("a")))))],
+                Box::new(Core::Lam("z".into(), Box::new(app2(v("j"), v("z"))))),
+            )),
+        );
+        let mut depth2 = HashMap::default();
+        let mut occ2 = HashMap::default();
+        occurrences(&lam_expr, 0, &mut depth2, &mut occ2);
+        assert!(occ2.get("ptr").unwrap().under_lambda, "ptr inside lambda-called helper must stay under_lambda");
+    }
+
+    #[test]
+    fn inline_pragma_specializes_partial_application_with_known_dict_or_fn() {
+        let app2 = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        // `fillGen` has INLINE with original arity 4 (`$d f mv hi`), called partially with 2 args
+        // (`$fDict` and `(\i -> i +# 1)`) as an argument to `worker`.
+        let dict = TopBind {
+            name: "T.$fDict".into(),
+            body: Core::Con("T.D:Dict".into(), vec![Core::Lam("z".into(), Box::new(Core::Prim("+#".into(), vec![v("z"), Core::Lit(Lit::Int(10))])))]),
+        };
+        let fill_gen = TopBind {
+            name: "T.fillGen".into(),
+            body: Core::Lam(
+                "d".into(),
+                Box::new(Core::Lam(
+                    "f".into(),
+                    Box::new(Core::Lam(
+                        "mv".into(),
+                        Box::new(Core::Lam(
+                            "hi".into(),
+                            Box::new(Core::Case(
+                                Box::new(v("d")),
+                                "dc".into(),
+                                vec![Alt::Con(
+                                    "T.D:Dict".into(),
+                                    vec!["m".into()],
+                                    app2(v("m"), app2(v("f"), Core::Prim("+#".into(), vec![v("mv"), v("hi")]))),
+                                )],
+                            )),
+                        )),
+                    )),
+                )),
+            ),
+        };
+        let pragma = TopBind { name: "T.$rule%inl0%T.fillGen%I4%A".into(), body: Core::Lit(Lit::Char('i')) };
+        let caller = TopBind {
+            name: "T.caller".into(),
+            body: Core::Lam(
+                "worker".into(),
+                Box::new(Core::Lam(
+                    "n".into(),
+                    Box::new(app2(
+                        app2(v("worker"), v("n")),
+                        app2(
+                            app2(v("T.fillGen"), v("T.$fDict")),
+                            Core::Lam(
+                                "i".into(),
+                                Box::new(Core::Prim("*#".into(), vec![v("i"), Core::Lit(Lit::Int(2))])),
+                            ),
+                        ),
+                    )),
+                )),
+            ),
+        };
+        let mut binds = vec![dict, fill_gen, pragma, caller];
+        simplify(&mut binds);
+        let c = binds.iter().find(|b| b.name == "T.caller").unwrap();
+        assert!(
+            !mentions(&c.body, "T.fillGen"),
+            "Expected partial INLINE application T.fillGen $fDict (\\i -> ...) to specialize: {:?}",
             c.body
         );
         assert_eq!(crate::core::lint::lint_program(&binds), Ok(()));
