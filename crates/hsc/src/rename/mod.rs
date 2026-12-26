@@ -2058,6 +2058,7 @@ impl<'a> Renamer<'a> {
             Pat::As(_, inner, _)
             | Pat::Bang(inner, _)
             | Pat::Sig(inner, _, _)
+            | Pat::PatSyn(_, inner, _, _)
             | Pat::View(_, inner, _) => self.is_irrefutable_pat(inner),
             Pat::Tuple(ps, _) => ps.iter().all(|p| self.is_irrefutable_pat(p)),
             Pat::Or(ps, _) => ps.iter().any(|p| self.is_irrefutable_pat(p)),
@@ -4246,8 +4247,9 @@ impl<'a> Renamer<'a> {
                             ),
                         });
                     }
+                    let irref_args = val_out.iter().all(is_syntactically_irrefutable);
                     let out = typed_args(val_out, &def.arg_types, loc);
-                    return Ok(subst_pat(&def.pat, &def.params, &out));
+                    return Ok(Pat::PatSyn(cq, Box::new(subst_pat(&def.pat, &def.params, &out)), irref_args, loc));
                 }
                 Pat::Con(cq, out, loc)
             }
@@ -4298,8 +4300,9 @@ impl<'a> Renamer<'a> {
                         }
                         out.push(renamed?);
                     }
+                    let irref_args = out.iter().all(is_syntactically_irrefutable);
                     let out = typed_args(out, &def.arg_types, loc);
-                    return Ok(subst_pat(&def.pat, &def.params, &out));
+                    return Ok(Pat::PatSyn(cq, Box::new(subst_pat(&def.pat, &def.params, &out)), irref_args, loc));
                 }
                 let entity = self.lookup_entity(&con, loc)?;
                 let mut out = Vec::new();
@@ -4414,6 +4417,9 @@ impl<'a> Renamer<'a> {
                 t.extend_variable_scope(&mut self.scoped_tyvars);
                 Pat::EmbType(t, loc)
             }
+            Pat::PatSyn(q, inner, irref, loc) => {
+                Pat::PatSyn(q, Box::new(self.pat(*inner, mode)?), irref, loc)
+            }
             Pat::OpChain(items, loc) => {
                 let mut toks: Vec<Tk<Pat, QName>> = Vec::with_capacity(items.len());
                 for it in items {
@@ -4450,7 +4456,10 @@ impl<'a> Renamer<'a> {
             Pat::Con(q, args, loc) if args.len() == 2 => {
                 let args: Vec<Pat> = args.into_iter().map(|a| self.expand_infix_patsyns(a)).collect();
                 match self.patsyn_of(&q) {
-                    Some(def) if def.params.len() == 2 => subst_pat(&def.pat, &def.params, &typed_args(args, &def.arg_types, loc)),
+                    Some(def) if def.params.len() == 2 => {
+                        let irref_args = args.iter().all(is_syntactically_irrefutable);
+                        Pat::PatSyn(q, Box::new(subst_pat(&def.pat, &def.params, &typed_args(args, &def.arg_types, loc))), irref_args, loc)
+                    }
                     _ => Pat::Con(q, args, loc),
                 }
             }
@@ -4699,7 +4708,12 @@ impl<'a> Renamer<'a> {
                 }
                 *dotdot = false;
             }
-            Pat::View(_, inner, _) | Pat::As(_, inner, _) | Pat::Lazy(inner, _) | Pat::Bang(inner, _) | Pat::Sig(inner, _, _) => {
+            Pat::View(_, inner, _)
+            | Pat::As(_, inner, _)
+            | Pat::Lazy(inner, _)
+            | Pat::Bang(inner, _)
+            | Pat::Sig(inner, _, _)
+            | Pat::PatSyn(_, inner, _, _) => {
                 self.expand_wildcards(inner, wildcard_vars)
             }
             Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Or(ps, _) => {
@@ -5388,7 +5402,9 @@ fn collect_pat_vars(p: &Pat, out: &mut Vec<(String, Loc)>) {
             out.push((v.clone(), *l));
             collect_pat_vars(inner, out);
         }
-        Pat::Lazy(inner, _) | Pat::Bang(inner, _) | Pat::Sig(inner, _, _) => collect_pat_vars(inner, out),
+        Pat::Lazy(inner, _) | Pat::Bang(inner, _) | Pat::Sig(inner, _, _) | Pat::PatSyn(_, inner, _, _) => {
+            collect_pat_vars(inner, out)
+        }
         Pat::OpChain(items, _) => {
             for it in items {
                 if let PatOpItem::Operand(p) = it {
@@ -5396,6 +5412,19 @@ fn collect_pat_vars(p: &Pat, out: &mut Vec<(String, Loc)>) {
                 }
             }
         }
+    }
+}
+
+/// True when a pattern argument to a pattern synonym imposes no additional refutability
+/// (variables, wildcards, lazy patterns, type args, or wrappers around them).
+fn is_syntactically_irrefutable(p: &Pat) -> bool {
+    match p {
+        Pat::Wild(_) | Pat::Var(..) | Pat::Lazy(..) | Pat::TyArg(..) | Pat::EmbType(..) => true,
+        Pat::As(_, inner, _)
+        | Pat::Bang(inner, _)
+        | Pat::Sig(inner, _, _)
+        | Pat::PatSyn(_, inner, _, _) => is_syntactically_irrefutable(inner),
+        _ => false,
     }
 }
 
@@ -5590,6 +5619,7 @@ fn pat_to_expr(p: &Pat) -> Option<Expr> {
             loc: *loc,
         },
         Pat::Wild(_) | Pat::As(..) | Pat::View(..) | Pat::Or(..) | Pat::TyArg(..) | Pat::EmbType(..) => return None,
+        Pat::PatSyn(_, inner, _, _) => pat_to_expr(inner)?,
     })
 }
 
@@ -5605,6 +5635,7 @@ fn conjoin(arg: &Pat, q: Pat, loc: Loc) -> Pat {
         Pat::As(x, inner, _) => Pat::As(x.clone(), Box::new(conjoin(inner, q, loc)), loc),
         Pat::Bang(inner, l) => Pat::Bang(Box::new(conjoin(inner, q, loc)), *l),
         Pat::Sig(inner, t, l) => Pat::Sig(Box::new(conjoin(inner, q, loc)), t.clone(), *l),
+        Pat::PatSyn(c, inner, irref, l) => Pat::PatSyn(c.clone(), Box::new(conjoin(inner, q, loc)), *irref, *l),
         _ => {
             let v = "patsyn%dup".to_string();
             let var = || Expr::Var(QName::unqual(v.clone()), loc);
@@ -5644,6 +5675,7 @@ fn subst_pat(p: &Pat, params: &[String], args: &[Pat]) -> Pat {
         Pat::Bang(q, loc) => Pat::Bang(Box::new(s(q)), *loc),
         Pat::Sig(q, t, loc) => Pat::Sig(Box::new(s(q)), t.clone(), *loc),
         Pat::View(e, q, loc) => Pat::View(e.clone(), Box::new(s(q)), *loc),
+        Pat::PatSyn(c, q, irref, loc) => Pat::PatSyn(c.clone(), Box::new(s(q)), *irref, *loc),
     }
 }
 
@@ -5903,7 +5935,7 @@ fn wild_tyvars_in_pat(p: &mut Pat, vars: &[String]) {
                 if let Some(x) = fp { wild_tyvars_in_pat(x, vars); }
             }
         }
-        Pat::As(_, x, _) | Pat::Lazy(x, _) | Pat::Bang(x, _) => wild_tyvars_in_pat(x, vars),
+        Pat::As(_, x, _) | Pat::Lazy(x, _) | Pat::Bang(x, _) | Pat::PatSyn(_, x, _, _) => wild_tyvars_in_pat(x, vars),
         Pat::Sig(x, t, _) => {
             wild_tyvars_in_pat(x, vars);
             wild_tyvars_in_type(t, vars, &mut Vec::new());
@@ -5948,6 +5980,10 @@ fn pat_con_names(p: &Pat, out: &mut Vec<String>) {
         }
         Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Or(ps, _) => ps.iter().for_each(|x| pat_con_names(x, out)),
         Pat::As(_, x, _) | Pat::Lazy(x, _) | Pat::Bang(x, _) | Pat::Sig(x, _, _) | Pat::View(_, x, _) => pat_con_names(x, out),
+        Pat::PatSyn(q, x, _, _) => {
+            out.push(q.name.clone());
+            pat_con_names(x, out);
+        }
         Pat::OpChain(items, _) => {
             for it in items {
                 match it {

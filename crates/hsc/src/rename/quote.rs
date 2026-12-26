@@ -676,6 +676,7 @@ impl Q<'_, '_> {
             Pat::Bang(x, _) => app(self.lib("bangP"), self.pat(x)?),
             Pat::Sig(x, t, _) => app(app(self.lib("sigP"), self.pat(x)?), self.ty(t)?),
             Pat::View(e, x, _) => app(app(self.lib("viewP"), self.exp(e)?), self.pat(x)?),
+            Pat::PatSyn(_, x, _, _) => self.pat(x)?,
             Pat::Splice(e, _) => (**e).clone(),
             _ => return self.err("this pattern"),
         })
@@ -917,7 +918,7 @@ fn pat_binders(p: &Pat, out: &mut Vec<String>) {
                 }
             }
         }
-        Pat::Lazy(x, _) | Pat::Bang(x, _) | Pat::Sig(x, _, _) | Pat::View(_, x, _) => pat_binders(x, out),
+        Pat::Lazy(x, _) | Pat::Bang(x, _) | Pat::Sig(x, _, _) | Pat::View(_, x, _) | Pat::PatSyn(_, x, _, _) => pat_binders(x, out),
         _ => {}
     }
 }

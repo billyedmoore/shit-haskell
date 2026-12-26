@@ -366,7 +366,7 @@ bin_enum!(Pat {
     0 => Var(a, b), 1 => Wild(a), 2 => Lit(a, b), 3 => NegLit(a, b), 4 => Con(a, b, c),
     5 => Rec { con, fields, dotdot, loc }, 6 => Tuple(a, b), 7 => List(a, b), 8 => As(a, b, c),
     9 => Lazy(a, b), 10 => Bang(a, b), 11 => Sig(a, b, c), 12 => View(a, b, c), 13 => OpChain(a, b),
-    14 => Splice(a, b), 15 => TyArg(a, b), 16 => Or(a, b), 17 => EmbType(a, b),
+    14 => Splice(a, b), 15 => TyArg(a, b), 16 => Or(a, b), 17 => EmbType(a, b), 18 => PatSyn(a, b, c, d),
 });
 bin_enum!(PatOpItem { 0 => Operand(a), 1 => Op(a, b) });
 
@@ -491,6 +491,7 @@ bin_struct!(TopBind { name, body });
 /// What the environment had before a module was checked: enough to tell its additions.
 pub struct Snapshot {
     instances: usize,
+    complete_sets: usize,
     keys: [usize; 10],
     family_eqns: FxHashMap<String, usize>,
     /// A boot interface already declared some of this module's names and instances.
@@ -514,13 +515,15 @@ pub struct EnvDelta {
     pub fields: Vec<(String, Vec<(String, usize)>)>,
     pub kinds: Vec<(String, Kind)>,
     pub tycon_roles: Vec<(String, Vec<Role>)>,
+    pub complete_sets: Vec<(Vec<String>, Option<String>)>,
 }
 
-bin_struct!(EnvDelta { data_decls, families, family_eqns, tycons, synonyms, datacons, classes, instances, values, fields, kinds, tycon_roles });
+bin_struct!(EnvDelta { data_decls, families, family_eqns, tycons, synonyms, datacons, classes, instances, values, fields, kinds, tycon_roles, complete_sets });
 
 pub fn snapshot(env: &Env, kinds: &EnvMap<Kind>) -> Snapshot {
     Snapshot {
         instances: env.instances.len(),
+        complete_sets: env.complete_sets.len(),
         keys: [
             env.data_decls.mark(), env.families.mark(), env.tycons.mark(),
             env.synonyms.mark(), env.datacons.mark(), env.classes.mark(),
@@ -599,6 +602,7 @@ pub fn delta(env: &Env, kinds: &EnvMap<Kind>, snap: &Snapshot, resolve: impl Fn(
         fields: new(&env.fields, k[7], owner),
         kinds: new(kinds, k[8], owner).into_iter().map(|(n, kd)| (n, resolve(&kd))).collect(),
         tycon_roles: new(&env.tycon_roles, k[9], owner),
+        complete_sets: env.complete_sets[snap.complete_sets.min(env.complete_sets.len())..].to_vec(),
     }
 }
 
@@ -620,11 +624,16 @@ pub fn apply(env: &mut Env, kinds: &mut EnvMap<Kind>, d: EnvDelta) {
     env.fields.extend(d.fields);
     kinds.extend(d.kinds);
     env.tycon_roles.extend(d.tycon_roles);
+    for cs in d.complete_sets {
+        if !env.complete_sets.contains(&cs) {
+            env.complete_sets.push(cs);
+        }
+    }
 }
 
 // ----- entries ---------------------------------------------------------------------------
 
-const MAGIC: &str = "hsc-module-cache 29";
+const MAGIC: &str = "hsc-module-cache 30";
 const CORE_MAGIC: &str = "hsc-module-core 1";
 
 /// Cached module metadata (everything needed to typecheck downstream modules without decoding

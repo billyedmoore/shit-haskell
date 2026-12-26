@@ -1335,7 +1335,8 @@ fn pat_loc(p: &Pat) -> Loc {
         | Pat::OpChain(_, l)
         | Pat::Splice(_, l)
         | Pat::TyArg(_, l)
-        | Pat::EmbType(_, l) => *l,
+        | Pat::EmbType(_, l)
+        | Pat::PatSyn(_, _, _, l) => *l,
     }
 }
 
@@ -1362,7 +1363,7 @@ fn strict_pat_exprs(p: &mut Pat) {
                 }
             }
         }
-        Pat::As(_, sub, _) | Pat::Lazy(sub, _) | Pat::Bang(sub, _) | Pat::Sig(sub, _, _) => {
+        Pat::As(_, sub, _) | Pat::Lazy(sub, _) | Pat::Bang(sub, _) | Pat::Sig(sub, _, _) | Pat::PatSyn(_, sub, _, _) => {
             strict_pat_exprs(sub);
         }
         Pat::View(e, sub, _) => {

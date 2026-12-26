@@ -1868,6 +1868,7 @@ fn pat_free_vars(p: &Pat, bound: &std::collections::HashSet<String>, free: &mut 
                 }
             }
         }
+        Pat::PatSyn(_, x, _, _) => pat_free_vars(x, bound, free),
         Pat::Var(..) | Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::TyArg(..) | Pat::EmbType(..) => {}
     }
 }

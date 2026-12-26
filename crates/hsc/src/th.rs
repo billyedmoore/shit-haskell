@@ -710,7 +710,7 @@ fn push_pat_vars(p: &Pat, out: &mut Vec<String>, record_fields: Option<&RecordFi
             out.push(v.clone());
             push_pat_vars(x, out, record_fields);
         }
-        Pat::Lazy(x, _) | Pat::Bang(x, _) | Pat::Sig(x, _, _) | Pat::View(_, x, _) => {
+        Pat::Lazy(x, _) | Pat::Bang(x, _) | Pat::Sig(x, _, _) | Pat::View(_, x, _) | Pat::PatSyn(_, x, _, _) => {
             push_pat_vars(x, out, record_fields)
         }
         Pat::OpChain(items, _) => {
@@ -931,7 +931,7 @@ fn collect_pat_refs(p: &Pat, out: &mut Vec<(QName, bool)>) {
                 collect_pat_refs(x, out);
             }
         }
-        Pat::As(_, x, _) | Pat::Lazy(x, _) | Pat::Bang(x, _) => collect_pat_refs(x, out),
+        Pat::As(_, x, _) | Pat::Lazy(x, _) | Pat::Bang(x, _) | Pat::PatSyn(_, x, _, _) => collect_pat_refs(x, out),
         Pat::Sig(x, t, _) => {
             collect_pat_refs(x, out);
             collect_type_refs(t, out);
@@ -1348,7 +1348,7 @@ fn walk_pat(
                 }
             }
         }
-        Pat::As(_, x, _) | Pat::Lazy(x, _) | Pat::Bang(x, _) => walk_pat(x, locals, rf, f),
+        Pat::As(_, x, _) | Pat::Lazy(x, _) | Pat::Bang(x, _) | Pat::PatSyn(_, x, _, _) => walk_pat(x, locals, rf, f),
         Pat::Sig(x, ty, _) => {
             walk_pat(x, locals, rf, f);
             walk_type(ty, locals, rf, f);

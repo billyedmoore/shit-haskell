@@ -3552,6 +3552,7 @@ impl Checker {
                 self.loc = *loc;
                 self.err("Illegal visible type pattern in this position")
             }
+            Pat::PatSyn(_, inner, _, _) => self.check_pat_usage(inner, ty, track),
             Pat::OpChain(..) => self.err("internal: unresolved pattern operator"),
             Pat::Splice(..) => self.err("internal: unexpanded pattern splice"),
         }
@@ -4017,7 +4018,7 @@ impl Checker {
                     || fields.iter().any(|(_, p)| p.as_ref().is_some_and(|p| self.pat_has_gadt_refinement(p)))
             }
             Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Or(ps, _) => ps.iter().any(|p| self.pat_has_gadt_refinement(p)),
-            Pat::Bang(s, _) | Pat::Lazy(s, _) | Pat::As(_, s, _) | Pat::Sig(s, _, _) | Pat::View(_, s, _) => {
+            Pat::Bang(s, _) | Pat::Lazy(s, _) | Pat::As(_, s, _) | Pat::Sig(s, _, _) | Pat::View(_, s, _) | Pat::PatSyn(_, s, _, _) => {
                 self.pat_has_gadt_refinement(s)
             }
             _ => false,
@@ -4044,7 +4045,7 @@ impl Checker {
                     || fields.iter().any(|(_, p)| p.as_ref().is_some_and(|p| self.pat_may_introduce_constraints(p)))
             }
             Pat::Tuple(ps, _) | Pat::List(ps, _) => ps.iter().any(|p| self.pat_may_introduce_constraints(p)),
-            Pat::Bang(s, _) | Pat::Lazy(s, _) | Pat::As(_, s, _) | Pat::Sig(s, _, _) | Pat::View(_, s, _) => {
+            Pat::Bang(s, _) | Pat::Lazy(s, _) | Pat::As(_, s, _) | Pat::Sig(s, _, _) | Pat::View(_, s, _) | Pat::PatSyn(_, s, _, _) => {
                 self.pat_may_introduce_constraints(s)
             }
             _ => false,
@@ -4061,7 +4062,7 @@ impl Checker {
         let zscrut = self.metas.zonk(scrut_ty);
         let zscrut_stripped = zscrut.strip_kind_sig();
         match pat {
-            Pat::Bang(s, _) | Pat::Lazy(s, _) | Pat::As(_, s, _) => {
+            Pat::Bang(s, _) | Pat::Lazy(s, _) | Pat::As(_, s, _) | Pat::PatSyn(_, s, _, _) => {
                 self.preshape_gadt_scrutinee(s, &zscrut);
             }
             // Do not pre-shape beneath an explicit pattern type signature.
@@ -4180,7 +4181,7 @@ impl Checker {
         let zscrut = self.metas.zonk(scrut_ty);
         let zscrut_stripped = zscrut.strip_kind_sig();
         match pat {
-            Pat::Bang(s, _) | Pat::Lazy(s, _) | Pat::As(_, s, _) => {
+            Pat::Bang(s, _) | Pat::Lazy(s, _) | Pat::As(_, s, _) | Pat::PatSyn(_, s, _, _) => {
                 self.collect_gadt_refined_metas(s, &zscrut, out);
             }
             // Do not pre-skolemize metas beneath an explicit pattern type signature
@@ -4893,6 +4894,7 @@ impl Checker {
             Pat::Bang(sub, _)
             | Pat::Sig(sub, _, _)
             | Pat::As(_, sub, _)
+            | Pat::PatSyn(_, sub, _, _)
             | Pat::View(_, sub, _) => self.irrefutable(sub),
             Pat::Tuple(ps, _) => ps.iter().all(|p| self.irrefutable(p)),
             Pat::Or(ps, _) => ps.iter().any(|p| self.irrefutable(p)),
@@ -5733,7 +5735,7 @@ fn pat_is_simple_defer(p: &Pat) -> bool {
     match p {
         Pat::Var(..) | Pat::Wild(..) => true,
         Pat::Tuple(ps, _) => ps.iter().all(pat_is_simple_defer),
-        Pat::Lazy(q, ..) | Pat::Bang(q, ..) | Pat::As(_, q, ..) | Pat::Sig(q, ..) => pat_is_simple_defer(q),
+        Pat::Lazy(q, ..) | Pat::Bang(q, ..) | Pat::As(_, q, ..) | Pat::Sig(q, ..) | Pat::PatSyn(_, q, ..) => pat_is_simple_defer(q),
         Pat::Con(q, ps, _) if q.name == "()" && ps.is_empty() => true,
         _ => false,
     }

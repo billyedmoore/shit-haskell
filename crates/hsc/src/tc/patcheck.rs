@@ -83,9 +83,14 @@ enum MPat {
     Con { key: String, args: Vec<MPat> },
     /// Literal pattern from an infinite domain (exact duplicates still overlap).
     Lit(LitKey),
-    /// Non-exhaustive opaque pattern (e.g. refutable view pattern, OverloadedLists).
-    /// Does not contribute to covering later patterns, but is still made redundant
-    /// by an earlier wildcard.
+    /// Refutable pattern whose domain cannot be proven exhaustive (e.g. refutable view pattern).
+    /// Unlike `Opaque`, it does NOT suppress incomplete-pattern warnings.
+    NonCovering,
+    /// Pattern synonym match preserving its global key, expanded pattern, and whether all
+    /// argument sub-patterns are syntactically irrefutable (for COMPLETE pragma checking).
+    PatSyn { key: String, inner: Box<MPat>, irref_args: bool },
+    /// Conservative opaque pattern (e.g. OverloadedLists on non-list type, splices) that
+    /// suppresses incomplete-pattern warnings while still being made redundant by a wildcard.
     Opaque,
 }
 
@@ -1092,11 +1097,20 @@ impl<'a> PatChecker<'a> {
                 MPat::Con { key, args: margs }
             }
             Pat::View(_, sub, _) => {
+                let _ = self.convert_pat(sub, &Ty::Con(String::new()), refs);
                 if is_irrefutable_pat(self.checker, sub) {
-                    let _ = self.convert_pat(sub, &Ty::Con(String::new()), refs);
                     MPat::Wild
                 } else {
-                    MPat::Opaque
+                    MPat::NonCovering
+                }
+            }
+            Pat::PatSyn(q, inner, irref_args, _) => {
+                let key = self.checker.resolve_key(&qkey(q));
+                let inner_mp = self.convert_pat(inner, ty, refs);
+                MPat::PatSyn {
+                    key,
+                    inner: Box::new(inner_mp),
+                    irref_args: *irref_args,
                 }
             }
             Pat::Or(alts, _) => {
@@ -1205,6 +1219,37 @@ impl<'a> PatChecker<'a> {
             return true;
         }
 
+        // Unwrap any PatSyn in q[0]; for Wild, check COMPLETE sets before unwrapping matrix.
+        if let MPat::PatSyn { inner, .. } = &q[0] {
+            let mut q2 = q.to_vec();
+            q2[0] = unwrap_patsyn(inner).clone();
+            return self.is_useful(matrix, &q2, tys, refs, depth);
+        }
+
+        if matches!(&q[0], MPat::Wild)
+            && !self.checker.env.complete_sets.is_empty()
+            && matrix.iter().any(|r| matches!(&r[0], MPat::PatSyn { .. }))
+        {
+            if let Some(members) = self.covered_complete_set(matrix, &tys[0], refs) {
+                for m in &members {
+                    let spec_p = self.specialize_complete_member(matrix, m);
+                    if self.is_useful(&spec_p, &q[1..], &tys[1..], refs, depth + 1) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+
+        // Unwrap PatSyn in column 0 of matrix for standard constructor/literal/default matching.
+        let unwrapped_matrix;
+        let matrix = if matrix.iter().any(|r| matches!(&r[0], MPat::PatSyn { .. })) {
+            unwrapped_matrix = unwrap_col0_patsyn(matrix);
+            unwrapped_matrix.as_slice()
+        } else {
+            matrix
+        };
+
         // Only query `single_boxing_con` (which resolves `tys[0]`) when column 0 actually
         // mixes a boxing constructor (`I#`, `C#`, ...) with a bare `Lit`.
         let has_box_con = matches!(&q[0], MPat::Con { key, .. } if is_boxing_con(key))
@@ -1260,10 +1305,11 @@ impl<'a> PatChecker<'a> {
                 let spec_p = specialize_lit(matrix, lit);
                 self.is_useful(&spec_p, &q[1..], &tys[1..], refs, depth + 1)
             }
-            MPat::Opaque => {
+            MPat::Opaque | MPat::NonCovering => {
                 let def_p = default_matrix(matrix);
                 self.is_useful(&def_p, &q[1..], &tys[1..], refs, depth + 1)
             }
+            MPat::PatSyn { .. } => unreachable!("unwrapped above"),
             MPat::Wild => {
                 let col_con_key = matrix.iter().find_map(|r| match &r[0] {
                     MPat::Con { key, .. } => Some(key.as_str()),
@@ -1340,18 +1386,66 @@ impl<'a> PatChecker<'a> {
         // Short-circuit: an all-Wild row covers every value in all remaining columns.
         if matrix
             .iter()
-            .any(|r| r.iter().all(|p| matches!(p, MPat::Wild)))
+            .any(|r| r.iter().all(|p| matches!(unwrap_patsyn(p), MPat::Wild)))
         {
             return Vec::new();
         }
-        // Conservative: when column 0 contains an Opaque pattern (view pattern, COMPLETE
-        // view-pattern synonym, or OverloadedLists on a non-list type), or its type comes
-        // from a failed/poisoned binding, we cannot prove that column 0 leaves values uncovered.
-        if matrix.iter().any(|r| matches!(&r[0], MPat::Opaque))
+        // Conservative: when column 0 contains an Opaque pattern (OverloadedLists on a non-list
+        // type, splice), or its type comes from a failed/poisoned binding, we cannot prove that
+        // column 0 leaves values uncovered. Note: `MPat::NonCovering` (e.g. refutable view
+        // patterns) intentionally does NOT suppress incomplete warnings.
+        if matrix
+            .iter()
+            .any(|r| matches!(unwrap_patsyn(&r[0]), MPat::Opaque))
             || touches_poisoned_meta(&self.checker.metas, &tys[0])
         {
             return Vec::new();
         }
+
+        // Check `{-# COMPLETE ... #-}` sets when column 0 uses at least one pattern synonym.
+        if !self.checker.env.complete_sets.is_empty()
+            && matrix.iter().any(|r| matches!(&r[0], MPat::PatSyn { .. }))
+        {
+            if let Some(members) = self.covered_complete_set(matrix, &tys[0], refs) {
+                let mut out = Vec::new();
+                for m in members {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    if self.steps_left == 0 {
+                        return Vec::new();
+                    }
+                    let rem = limit - out.len();
+                    let spec_p = self.specialize_complete_member(matrix, &m);
+                    let tail_wits = self.uncovered(&spec_p, &tys[1..], refs, rem, depth + 1);
+                    if self.steps_left == 0 {
+                        return Vec::new();
+                    }
+                    for tw in tail_wits {
+                        let mut row = Vec::with_capacity(1 + tw.len());
+                        row.push(Witness::Con {
+                            key: m.clone(),
+                            args: Vec::new(),
+                        });
+                        row.extend(tw);
+                        out.push(row);
+                        if out.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+                return out;
+            }
+        }
+
+        // Unwrap any PatSyn in column 0 to its expanded underlying pattern for normal checking.
+        let unwrapped_matrix;
+        let matrix = if matrix.iter().any(|r| matches!(&r[0], MPat::PatSyn { .. })) {
+            unwrapped_matrix = unwrap_col0_patsyn(matrix);
+            unwrapped_matrix.as_slice()
+        } else {
+            matrix
+        };
 
         // Lift bare `Lit` patterns only when column 0 has both a boxing constructor and a Lit.
         let has_box_con = matrix
@@ -1719,6 +1813,118 @@ impl<'a> PatChecker<'a> {
             msg
         }
     }
+
+    /// Returns the members of a `{-# COMPLETE ... #-}` set that is fully covered (with
+    /// irrefutable argument sub-patterns) in column 0 of `matrix` and compatible with `ty`.
+    fn covered_complete_set(
+        &mut self,
+        matrix: &[Vec<MPat>],
+        ty: &Ty,
+        refs: &HashMap<u32, Ty>,
+    ) -> Option<Vec<String>> {
+        let mut covered: HashSet<String> = HashSet::new();
+        for row in matrix {
+            let mut cur = &row[0];
+            while let MPat::PatSyn { key, inner, irref_args } = cur {
+                if *irref_args {
+                    covered.insert(key.clone());
+                    covered.insert(self.checker.resolve_key(key));
+                }
+                cur = inner;
+            }
+            if let MPat::Con { key, args } = cur {
+                if args.iter().all(|a| matches!(unwrap_patsyn(a), MPat::Wild)) {
+                    covered.insert(key.clone());
+                    covered.insert(self.checker.resolve_key(key));
+                }
+            }
+        }
+        if covered.is_empty() {
+            return None;
+        }
+        let resolved_tc = {
+            let resolved = self.resolve_ty(ty, refs);
+            let inner = strip_poly_wrappers(&resolved);
+            match inner.split_apps().0 {
+                Ty::Con(tc) if !tc.is_empty() => Some(tc.clone()),
+                _ => None,
+            }
+        };
+        for (members, opt_tycon) in &self.checker.env.complete_sets {
+            if members.is_empty() {
+                continue;
+            }
+            if let Some(target_tc) = opt_tycon {
+                if let Some(actual_tc) = &resolved_tc {
+                    if !same_tycon_name(actual_tc, target_tc)
+                        && self.checker.resolve_key(actual_tc) != self.checker.resolve_key(target_tc)
+                    {
+                        continue;
+                    }
+                }
+            }
+            if members
+                .iter()
+                .all(|m| covered.contains(m) || covered.contains(&self.checker.resolve_key(m)))
+            {
+                return Some(members.clone());
+            }
+        }
+        None
+    }
+
+    fn specialize_complete_member(&self, matrix: &[Vec<MPat>], member: &str) -> Vec<Vec<MPat>> {
+        let resolved_member = self.checker.resolve_key(member);
+        let mut out = Vec::new();
+        for row in matrix {
+            if matches!(unwrap_patsyn(&row[0]), MPat::Wild) {
+                out.push(row[1..].to_vec());
+                continue;
+            }
+            let mut cur = &row[0];
+            let mut matched = false;
+            while let MPat::PatSyn { key, inner, irref_args } = cur {
+                if *irref_args && (key == member || self.checker.resolve_key(key) == resolved_member) {
+                    matched = true;
+                    break;
+                }
+                cur = inner;
+            }
+            if !matched {
+                if let MPat::Con { key, args } = cur {
+                    if (key == member || self.checker.resolve_key(key) == resolved_member)
+                        && args.iter().all(|a| matches!(unwrap_patsyn(a), MPat::Wild))
+                    {
+                        matched = true;
+                    }
+                }
+            }
+            if matched {
+                out.push(row[1..].to_vec());
+            }
+        }
+        out
+    }
+}
+
+fn unwrap_patsyn(mut p: &MPat) -> &MPat {
+    while let MPat::PatSyn { inner, .. } = p {
+        p = inner;
+    }
+    p
+}
+
+fn unwrap_col0_patsyn(matrix: &[Vec<MPat>]) -> Vec<Vec<MPat>> {
+    matrix
+        .iter()
+        .map(|row| {
+            let mut r = row.clone();
+            if matches!(&r[0], MPat::PatSyn { .. }) {
+                r[0] = unwrap_patsyn(&r[0]).clone();
+            }
+            r
+        })
+        .collect()
 }
 
 fn is_opaque_tycon(checker: &Checker, tc_name: &str) -> bool {
@@ -1878,6 +2084,7 @@ fn is_irrefutable_pat(checker: &Checker, pat: &Pat) -> bool {
         Pat::As(_, sub, _)
         | Pat::Bang(sub, _)
         | Pat::Sig(sub, _, _)
+        | Pat::PatSyn(_, sub, _, _)
         | Pat::View(_, sub, _) => is_irrefutable_pat(checker, sub),
         Pat::Tuple(ps, _) => ps.iter().all(|p| is_irrefutable_pat(checker, p)),
         Pat::Or(ps, _) => ps.iter().any(|p| is_irrefutable_pat(checker, p)),
@@ -1920,7 +2127,9 @@ fn param_var_name(pat: &Pat) -> Option<&str> {
     match pat {
         Pat::Var(v, _) => Some(v.as_str()),
         Pat::As(v, _, _) => Some(v.as_str()),
-        Pat::Bang(inner, _) | Pat::Lazy(inner, _) | Pat::Sig(inner, _, _) => param_var_name(inner),
+        Pat::Bang(inner, _) | Pat::Lazy(inner, _) | Pat::Sig(inner, _, _) | Pat::PatSyn(_, inner, _, _) => {
+            param_var_name(inner)
+        }
         _ => None,
     }
 }
@@ -1942,7 +2151,11 @@ fn remove_pat_bound_names(pat: &Pat, param_cols: &mut HashMap<&str, usize>) {
             param_cols.remove(v.as_str());
             remove_pat_bound_names(inner, param_cols);
         }
-        Pat::Bang(inner, _) | Pat::Lazy(inner, _) | Pat::Sig(inner, _, _) | Pat::View(_, inner, _) => {
+        Pat::Bang(inner, _)
+        | Pat::Lazy(inner, _)
+        | Pat::Sig(inner, _, _)
+        | Pat::PatSyn(_, inner, _, _)
+        | Pat::View(_, inner, _) => {
             remove_pat_bound_names(inner, param_cols);
         }
         Pat::Con(_, args, _) | Pat::Tuple(args, _) | Pat::List(args, _) => {
@@ -2117,9 +2330,11 @@ fn format_witness(w: &Witness, need_parens: bool) -> String {
 fn pat_has_lazy(pat: &Pat) -> bool {
     match pat {
         Pat::Lazy(..) => true,
-        Pat::As(_, sub, _) | Pat::Bang(sub, _) | Pat::Sig(sub, _, _) | Pat::View(_, sub, _) => {
-            pat_has_lazy(sub)
-        }
+        Pat::As(_, sub, _)
+        | Pat::Bang(sub, _)
+        | Pat::Sig(sub, _, _)
+        | Pat::PatSyn(_, sub, _, _)
+        | Pat::View(_, sub, _) => pat_has_lazy(sub),
         Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Con(_, ps, _) | Pat::Or(ps, _) => {
             ps.iter().any(pat_has_lazy)
         }
@@ -2140,6 +2355,7 @@ fn pat_has_or(pat: &Pat) -> bool {
         Pat::As(_, sub, _)
         | Pat::Bang(sub, _)
         | Pat::Sig(sub, _, _)
+        | Pat::PatSyn(_, sub, _, _)
         | Pat::View(_, sub, _)
         | Pat::Lazy(sub, _) => pat_has_or(sub),
         Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Con(_, ps, _) => ps.iter().any(pat_has_or),
@@ -2217,6 +2433,10 @@ fn expand_pat_or(pat: &Pat, cap: usize) -> Vec<Pat> {
             .into_iter()
             .map(|s| Pat::Sig(Box::new(s), ty.clone(), *loc))
             .collect(),
+        Pat::PatSyn(c, sub, irref, loc) => expand_pat_or(sub, cap)
+            .into_iter()
+            .map(|s| Pat::PatSyn(c.clone(), Box::new(s), *irref, *loc))
+            .collect(),
         _ => vec![pat.clone()],
     }
 }
@@ -2227,6 +2447,7 @@ fn pat_has_list(pat: &Pat) -> bool {
         Pat::As(_, sub, _)
         | Pat::Bang(sub, _)
         | Pat::Sig(sub, _, _)
+        | Pat::PatSyn(_, sub, _, _)
         | Pat::View(_, sub, _)
         | Pat::Lazy(sub, _) => pat_has_list(sub),
         Pat::Tuple(ps, _) | Pat::Con(_, ps, _) | Pat::Or(ps, _) => ps.iter().any(pat_has_list),
@@ -2247,6 +2468,7 @@ fn pat_has_str_lit(pat: &Pat) -> bool {
         Pat::As(_, sub, _)
         | Pat::Bang(sub, _)
         | Pat::Sig(sub, _, _)
+        | Pat::PatSyn(_, sub, _, _)
         | Pat::View(_, sub, _)
         | Pat::Lazy(sub, _) => pat_has_str_lit(sub),
         Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Con(_, ps, _) | Pat::Or(ps, _) => {
@@ -2267,7 +2489,9 @@ fn pat_has_str_lit(pat: &Pat) -> bool {
 /// Used to record lightweight `var -> constructor` facts for `-Wincomplete-record-updates`.
 pub(crate) fn pat_head_con(checker: &Checker, pat: &Pat) -> Option<String> {
     match pat {
-        Pat::As(_, sub, _) | Pat::Bang(sub, _) | Pat::Sig(sub, _, _) => pat_head_con(checker, sub),
+        Pat::As(_, sub, _) | Pat::Bang(sub, _) | Pat::Sig(sub, _, _) | Pat::PatSyn(_, sub, _, _) => {
+            pat_head_con(checker, sub)
+        }
         Pat::Con(q, _, _) => Some(checker.resolve_key(&qkey(q))),
         Pat::Rec { con, .. } => Some(checker.resolve_key(&qkey(con))),
         _ => None,
@@ -2276,7 +2500,7 @@ pub(crate) fn pat_head_con(checker: &Checker, pat: &Pat) -> Option<String> {
 
 fn pat_subpats_irrefutable(checker: &Checker, pat: &Pat) -> bool {
     match pat {
-        Pat::As(_, sub, _) | Pat::Bang(sub, _) | Pat::Sig(sub, _, _) => {
+        Pat::As(_, sub, _) | Pat::Bang(sub, _) | Pat::Sig(sub, _, _) | Pat::PatSyn(_, sub, _, _) => {
             pat_subpats_irrefutable(checker, sub)
         }
         Pat::Con(_, args, _) => args.iter().all(|a| is_irrefutable_pat(checker, a)),
@@ -3249,14 +3473,19 @@ mod tests {
     fn view_patterns_and_stuck_gadt_families_do_not_false_positive() {
         let mut tc = setup_checker();
 
-        // View pattern in column 0 -> conservative, 0 false incomplete warnings.
+        // Refutable view pattern without fallback -> warns IncompletePatterns (matches GHC).
         let alts_view = vec![AstAlt {
             pat: Pat::View(Box::new(Expr::Wild(loc(2))), Box::new(Pat::Con(q("M", "Just"), vec![Pat::Wild(loc(2))], loc(2))), loc(2)),
             rhs: plain_rhs(),
             loc: loc(2),
         }];
         tc.check_case_exhaustiveness(&alts_view, &Ty::con("GHC.Types.Int"), loc(1), CaseContext::Case);
-        assert!(tc.warnings.is_empty(), "view pattern should not false-positive: {:?}", tc.warnings);
+        assert!(
+            tc.warnings.iter().any(|w| w.2 == Warning::IncompletePatterns),
+            "refutable view pattern without fallback should warn IncompletePatterns: {:?}",
+            tc.warnings
+        );
+        tc.warnings.clear();
 
         // Stuck type family returning a GADT (Expr): type_shape falls back to Infinite,
         // and column 0 has MPat::Con(EInt) -> do not claim `_` is unmatched.

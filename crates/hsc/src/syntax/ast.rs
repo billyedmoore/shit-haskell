@@ -539,6 +539,10 @@ pub enum Pat {
     TyArg(Type, Loc),
     /// ExplicitNamespaces / RequiredTypeArguments: `(type t)` visible type binder in a pattern.
     EmbType(Type, Loc),
+    /// An expanded pattern synonym, retaining its renamed name and whether all argument
+    /// patterns passed to it were syntactically irrefutable (for COMPLETE pragmas and
+    /// required constraint checking).
+    PatSyn(QName, Box<Pat>, bool, Loc),
 }
 
 #[derive(Clone, Debug, PartialEq)]

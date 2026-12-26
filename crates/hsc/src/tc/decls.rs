@@ -745,6 +745,17 @@ impl Checker {
         // type synonyms in kind annotations (`Type`, `LiftedRep`, `Nat`, `UnliftedType`, ...).
         check_type_synonym_cycles(&m.name, decls).map_err(TcErrors::from)?;
 
+        // Register COMPLETE pragmas so patcheck sees them both locally and across modules.
+        for d in decls {
+            if let Decl::Complete { cons, tycon, .. } = d {
+                let members: Vec<String> = cons.iter().map(|(q, _)| global_tycon_name(q)).collect();
+                let tc = tycon.as_ref().map(|(q, _)| global_tycon_name(q));
+                if !self.env.complete_sets.iter().any(|(m, t)| *m == members && *t == tc) {
+                    self.env.complete_sets.push((members, tc));
+                }
+            }
+        }
+
         // Type families: declared first, so that equations and uses can refer to them.
         let mut family_decls: Vec<(&Decl, Option<&ClassDecl>)> = Vec::new();
         for d in decls {

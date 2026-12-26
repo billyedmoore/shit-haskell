@@ -881,7 +881,7 @@ impl UsedVars {
                     }
                 }
             }
-            Pat::As(_, inner, _) | Pat::Lazy(inner, _) | Pat::Bang(inner, _) | Pat::Sig(inner, _, _) => {
+            Pat::As(_, inner, _) | Pat::Lazy(inner, _) | Pat::Bang(inner, _) | Pat::Sig(inner, _, _) | Pat::PatSyn(_, inner, _, _) => {
                 self.visit_pat(inner);
             }
             Pat::OpChain(items, _) => {

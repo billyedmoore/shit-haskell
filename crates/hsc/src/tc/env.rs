@@ -687,4 +687,6 @@ pub struct Env {
     pub fields: EnvMap<Vec<(String, usize)>>,
     /// Explicit role annotations (`type role T r1 r2 ...`) by global type constructor name.
     pub tycon_roles: EnvMap<Vec<crate::syntax::ast::Role>>,
+    /// `{-# COMPLETE con1, con2, ... [:: TyCon] #-}` sets (global names).
+    pub complete_sets: Vec<(Vec<String>, Option<String>)>,
 }

@@ -1940,6 +1940,7 @@ fn qualify_pat(p: &Pat, module: &str) -> Pat {
         Pat::Bang(sub, l) => Pat::Bang(Box::new(qualify_pat(sub, module)), *l),
         Pat::Sig(sub, t, l) => Pat::Sig(Box::new(qualify_pat(sub, module)), t.clone(), *l),
         Pat::View(e, sub, l) => Pat::View(e.clone(), Box::new(qualify_pat(sub, module)), *l),
+        Pat::PatSyn(c, sub, irref, l) => Pat::PatSyn(c.clone(), Box::new(qualify_pat(sub, module)), *irref, *l),
         Pat::Rec { con, fields, dotdot, loc } => Pat::Rec {
             con: con.clone(),
             fields: fields
@@ -2078,7 +2079,7 @@ fn collect_pat(p: &Pat, out: &mut HashSet<String>) {
             collect_pat(sub, out);
         }
         Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Or(ps, _) => ps.iter().for_each(|x| collect_pat(x, out)),
-        Pat::As(_, sub, _) | Pat::Lazy(sub, _) | Pat::Bang(sub, _) | Pat::Sig(sub, _, _) => collect_pat(sub, out),
+        Pat::As(_, sub, _) | Pat::Lazy(sub, _) | Pat::Bang(sub, _) | Pat::Sig(sub, _, _) | Pat::PatSyn(_, sub, _, _) => collect_pat(sub, out),
         Pat::Rec { fields, .. } => {
             for (_, s) in fields {
                 if let Some(s) = s {
