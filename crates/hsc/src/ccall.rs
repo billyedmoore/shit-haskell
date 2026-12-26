@@ -19,6 +19,8 @@ extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
     fn dlopen(file: *const std::ffi::c_char, mode: i32) -> *mut c_void;
     fn dlerror() -> *const std::ffi::c_char;
+    fn malloc(n: usize) -> *mut u8;
+    fn free(ptr: *mut c_void);
 }
 
 /// `RTLD_DEFAULT`: the global symbols of the program and the libraries it has loaded.
@@ -308,6 +310,9 @@ pub fn is_rts_override_sym(sym: &str) -> bool {
             | "rts_IOManagerIsWin32Native"
             | "nocldstop"
             | "genSym"
+            | "newArena"
+            | "arenaAlloc"
+            | "arenaFree"
     )
 }
 
@@ -620,6 +625,33 @@ fn rts_fallback(sym: &str) -> Option<*mut c_void> {
         GHC_UNIQUE_COUNTER64.fetch_add(inc, Ordering::SeqCst).wrapping_add(inc)
     }
 
+    extern "C" fn hsc_new_arena() -> *mut c_void {
+        Box::into_raw(Box::new(Vec::<*mut c_void>::new())) as *mut c_void
+    }
+
+    extern "C" fn hsc_arena_alloc(arena: *mut c_void, size: usize) -> *mut c_void {
+        if arena.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: `malloc` returns an aligned allocation or null; `arena` came from `hsc_new_arena`.
+        let p = unsafe { malloc(size.max(1)) } as *mut c_void;
+        if !p.is_null() {
+            unsafe { &mut *(arena as *mut Vec<*mut c_void>) }.push(p);
+        }
+        p
+    }
+
+    extern "C" fn hsc_arena_free(arena: *mut c_void) {
+        if arena.is_null() {
+            return;
+        }
+        // SAFETY: `arena` came from `hsc_new_arena` and every entry came from `malloc`.
+        let ptrs = unsafe { Box::from_raw(arena as *mut Vec<*mut c_void>) };
+        for p in *ptrs {
+            unsafe { free(p) };
+        }
+    }
+
     match sym {
         "ghc_unique_counter64" => Some((&GHC_UNIQUE_COUNTER64 as *const AtomicU64) as *mut c_void),
         "ghc_unique_inc" => Some((&GHC_UNIQUE_INC as *const AtomicI64) as *mut c_void),
@@ -628,6 +660,9 @@ fn rts_fallback(sym: &str) -> Option<*mut c_void> {
         "rts_IOManagerIsWin32Native" => Some((&RTS_IOMANAGER_IS_WIN32_NATIVE as *const AtomicI32) as *mut c_void),
         "nocldstop" => Some((&NOCLDSTOP as *const AtomicI64) as *mut c_void),
         "genSym" => Some(hsc_gen_sym as *mut c_void),
+        "newArena" => Some(hsc_new_arena as *mut c_void),
+        "arenaAlloc" => Some(hsc_arena_alloc as *mut c_void),
+        "arenaFree" => Some(hsc_arena_free as *mut c_void),
         _ => None,
     }
 }
