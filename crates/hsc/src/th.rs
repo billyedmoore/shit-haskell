@@ -674,7 +674,7 @@ fn splice_module_at(imports: Vec<Import>, before: Vec<Decl>, splices: &[Splice],
         PRINT_TOP_DECLS,
         Expr::Sig(Box::new(th_var("GHC.Internal.TH.Syntax", "hscPrintTopDecls", module_loc)), io_unit, module_loc),
     ));
-    Module { name: name.to_string(), exports: None, export_locs: Vec::new(), imports, decls, kind_annotations: Vec::new(), erased_types: Vec::new(), loc: module_loc, rules: Vec::new(), has_rules: false, inlines: Vec::new(), visible_cons: None }
+    Module { name: name.to_string(), exports: None, export_locs: Vec::new(), imports, decls, kind_annotations: Vec::new(), erased_types: Vec::new(), loc: module_loc, rules: Vec::new(), has_rules: false, inlines: Vec::new(), visible_cons: None, deprecations: Vec::new() }
 }
 
 // ----- walking the expressions and patterns of a module ----------------------------------
@@ -4331,7 +4331,7 @@ pub fn reify_values_module(values: &[(String, String, &crate::tc::types::Scheme)
         loc,
     };
     let decls = vec![fun(REIFY_VALUES, body), fun(REIFY_VALUES_IO, Expr::Sig(Box::new(set), io_unit, loc))];
-    Module { name: name.to_string(), exports: None, export_locs: Vec::new(), imports: Vec::new(), decls, kind_annotations: Vec::new(), erased_types: Vec::new(), loc, rules: Vec::new(), has_rules: false, inlines: Vec::new(), visible_cons: None }
+    Module { name: name.to_string(), exports: None, export_locs: Vec::new(), imports: Vec::new(), decls, kind_annotations: Vec::new(), erased_types: Vec::new(), loc, rules: Vec::new(), has_rules: false, inlines: Vec::new(), visible_cons: None, deprecations: Vec::new() }
 }
 
 /// The binding of `reify_values_module`.

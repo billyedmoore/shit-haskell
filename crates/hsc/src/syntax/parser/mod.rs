@@ -981,6 +981,7 @@ impl Parser {
             has_rules: false,
             inlines: Vec::new(),
             visible_cons: None,
+            deprecations: Vec::new(),
         })
     }
 

@@ -73,6 +73,9 @@ pub struct Module {
     /// Data constructors (`Mod.Con`) in scope in this module (populated by the renamer);
     /// used by `Coercible` to enforce abstract newtype visibility.
     pub visible_cons: Option<std::collections::HashSet<String>>,
+    /// Top-level `{-# DEPRECATED names "msg" #-}` pragmas: `(namespace_filter, name)` pairs and message.
+    /// `namespace_filter` is `Some(true)` for `data`, `Some(false)` for `type`, `None` for both.
+    pub deprecations: Vec<(Vec<(Option<bool>, String)>, String, Loc)>,
 }
 
 /// `{-# INLINE [activation] name #-}` (`inline`), or `NOINLINE` (not `inline`).

@@ -2911,6 +2911,13 @@ impl Checker {
             }
         };
         let is_orphan = InstInfo::compute_is_orphan(&dict, &class, &head, &kinds, Some(&self.env.families));
+        if !derived && is_orphan {
+            self.warnings.push((
+                id.loc,
+                format!("Orphan instance: instance {}", super::types::unqualify(&class)),
+                crate::diagnostic::Warning::Orphans,
+            ));
+        }
         self.env.instances.push(InstInfo {
             class,
             nvars: tvs.len() as u32,

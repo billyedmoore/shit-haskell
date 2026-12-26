@@ -459,7 +459,7 @@ impl Lexer {
         if matches!(name.as_str(), "OVERLAPPABLE" | "OVERLAPPING" | "OVERLAPS" | "INCOHERENT") {
             return Ok((nl, Some(Tok::Overlap(name)), PragmaLayout::None));
         }
-        if ["LANGUAGE", "OPTIONS_GHC", "RULES", "INLINE", "NOINLINE", "MINIMAL", "COMPLETE"].contains(&name.as_str()) {
+        if ["LANGUAGE", "OPTIONS_GHC", "RULES", "INLINE", "NOINLINE", "MINIMAL", "COMPLETE", "DEPRECATED"].contains(&name.as_str()) {
             let body_start = body.len() - body.trim_start().len() + name_len;
             let after_name = &body[body_start..];
             let padding = after_name.len() - after_name.trim_start().len();
@@ -475,7 +475,7 @@ impl Lexer {
             } else {
                 after_name.trim().to_string()
             };
-            let layout = if matches!(name.as_str(), "RULES" | "INLINE" | "NOINLINE" | "COMPLETE") {
+            let layout = if matches!(name.as_str(), "RULES" | "INLINE" | "NOINLINE" | "COMPLETE" | "DEPRECATED") {
                 PragmaLayout::Decl
             } else {
                 PragmaLayout::None
@@ -491,7 +491,7 @@ impl Lexer {
         }
         let layout = match name.as_str() {
             "SCC" => PragmaLayout::Scc,
-            "ANN" | "DEPRECATED" | "INLINABLE" | "INLINEABLE" | "OPAQUE" | "SPECIALISE"
+            "ANN" | "INLINABLE" | "INLINEABLE" | "OPAQUE" | "SPECIALISE"
             | "SPECIALIZE" | "WARNING" => PragmaLayout::Decl,
             _ => PragmaLayout::None,
         };

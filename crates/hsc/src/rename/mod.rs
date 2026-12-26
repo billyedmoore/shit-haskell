@@ -98,6 +98,7 @@ pub struct RenameIndex {
     pub fixities: HashMap<GName, (Assoc, u8)>,
     pub no_selectors: HashSet<GName>,
     pub patsyns: HashMap<GName, PatSynDef>,
+    pub deprecations: HashMap<(GName, bool), String>,
 }
 
 impl Default for RenameIndex {
@@ -110,6 +111,7 @@ impl Default for RenameIndex {
             fixities,
             no_selectors: HashSet::default(),
             patsyns: HashMap::default(),
+            deprecations: HashMap::default(),
         }
     }
 }
@@ -138,12 +140,16 @@ impl RenameIndex {
         for (g, d) in &iface.patsyns {
             self.patsyns.insert(g.clone(), d.clone());
         }
+        for (k, msg) in &iface.deprecations {
+            self.deprecations.insert(k.clone(), msg.clone());
+        }
     }
 
     pub fn remove_module(&mut self, module: &str) {
         self.fixities.retain(|g, _| g.module != module);
         self.no_selectors.retain(|g| g.module != module);
         self.patsyns.retain(|g, _| g.module != module);
+        self.deprecations.retain(|(g, _), _| g.module != module);
     }
 }
 
@@ -931,6 +937,19 @@ impl<'a> Renamer<'a> {
                 }
             }
         };
+        let mut deprecations = BTreeMap::new();
+        for (names, msg, _) in &m.deprecations {
+            for (ns_opt, name) in names {
+                for e in self.own.iter().flat_map(|e| std::iter::once(e).chain(e.subs.iter())) {
+                    if e.occ() == name {
+                        let is_val = e.kind.is_value();
+                        if ns_opt.is_none_or(|want_val| want_val == is_val) {
+                            deprecations.insert((e.global.clone(), is_val), msg.clone());
+                        }
+                    }
+                }
+            }
+        }
         let iface = Iface {
             module: self.module.clone(),
             exports,
@@ -938,6 +957,7 @@ impl<'a> Renamer<'a> {
             patsyns,
             no_selectors,
             trust,
+            deprecations,
         };
         let mut visible_cons = std::collections::HashSet::new();
         for e in self.vals.values().flatten().chain(self.qvals.values().flatten()) {
@@ -969,6 +989,7 @@ impl<'a> Renamer<'a> {
             has_rules: m.has_rules,
             inlines: Vec::new(),
             visible_cons: Some(visible_cons),
+            deprecations: Vec::new(),
         };
         Ok((module, iface, warnings))
     }
@@ -1056,6 +1077,18 @@ impl<'a> Renamer<'a> {
                     let found = self.select_import_item(&iface.exports, item, false);
                     match found {
                         Ok(list) => {
+                            if let IEItem::Thing { name, subs: Subs::All | Subs::AllPlus(_) } = item {
+                                if list.iter().all(|e| e.subs.is_empty()) {
+                                    self.warnings.push((
+                                        item_loc,
+                                        format!(
+                                            "The import item ‘{}(..)’ suggests that ‘{}’ has (in-scope) constructors or class methods, but it has none",
+                                            name.name, name.name
+                                        ),
+                                        crate::diagnostic::Warning::DodgyImports,
+                                    ));
+                                }
+                            }
                             if let Some(t) = &mut tracked {
                                 t.push((item, item_loc, Some(list.clone())));
                             }
@@ -1783,6 +1816,7 @@ impl<'a> Renamer<'a> {
         }
         match self.lookup_global_val(q) {
             Ok(e) => {
+                self.check_deprecated(&e.global, true, loc);
                 if let Some(tracker) = &mut self.unused {
                     tracker.record_global_ref(&e.global, true, q.qual.as_deref());
                 }
@@ -1796,6 +1830,22 @@ impl<'a> Renamer<'a> {
             }
             Err(cands) if cands.is_empty() => Err(self.unbound(q, loc, Ns::Value, con)),
             Err(cands) => Err(self.ambiguous(q, &cands, loc)),
+        }
+    }
+
+    fn check_deprecated(&mut self, global: &GName, is_value: bool, loc: Loc) {
+        if self.in_quote > 0 || global.module == self.module {
+            return;
+        }
+        if let Some(msg) = self.imported.deprecations.get(&(global.clone(), is_value)) {
+            self.warnings.push((
+                loc,
+                format!(
+                    "In the use of ‘{}’ (imported from {}):\nDeprecated: \"{}\"",
+                    global.name, global.module, msg
+                ),
+                crate::diagnostic::Warning::Deprecations,
+            ));
         }
     }
 
@@ -1878,6 +1928,7 @@ impl<'a> Renamer<'a> {
             if bare.starts_with(|c: char| c.is_uppercase() || c == ':') {
                 return match constructor {
                     Ok(e) if e.kind == EntKind::Con => {
+                        self.check_deprecated(&e.global, true, loc);
                         if let Some(tracker) = &mut self.unused {
                             tracker.record_global_ref(&e.global, true, q.qual.as_deref());
                         }
@@ -1900,6 +1951,7 @@ impl<'a> Renamer<'a> {
         }
         match self.lookup_global(q, Ns::Type) {
             Ok(e) => {
+                self.check_deprecated(&e.global, false, loc);
                 if let Some(tracker) = &mut self.unused {
                     tracker.record_global_ref(&e.global, false, q.qual.as_deref());
                 }
@@ -1911,6 +1963,7 @@ impl<'a> Renamer<'a> {
             // With DataKinds, a constructor can also be promoted without a tick.
             Err(c) if c.is_empty() => match self.lookup_global(q, Ns::Value) {
                 Ok(e) if e.kind == EntKind::Con && self.data_kinds => {
+                    self.check_deprecated(&e.global, true, loc);
                     if let Some(tracker) = &mut self.unused {
                         tracker.record_global_ref(&e.global, true, q.qual.as_deref());
                     }
@@ -2301,6 +2354,29 @@ impl<'a> Renamer<'a> {
         Ok(())
     }
 
+    fn check_shadow(&mut self, occ: &str, loc: Loc, include_top: bool) {
+        if self.in_quote > 0
+            || occ.is_empty()
+            || occ.starts_with('_')
+            || occ.contains('%')
+            || occ.starts_with('$')
+        {
+            return;
+        }
+        let scopes = if include_top {
+            &self.locals[..]
+        } else {
+            &self.locals[..self.locals.len().saturating_sub(1)]
+        };
+        if scopes.iter().any(|s| s.contains_key(occ)) {
+            self.warnings.push((
+                loc,
+                format!("This binding for ‘{occ}’ shadows the existing binding"),
+                crate::diagnostic::Warning::NameShadowing,
+            ));
+        }
+    }
+
     fn bind(&mut self, occ: &str, loc: Loc, mode: BindMode) -> RR<String> {
         if let Some(seen) = &mut self.pat_seen {
             if !seen.insert(occ.to_string()) {
@@ -2313,6 +2389,7 @@ impl<'a> Renamer<'a> {
         match mode {
             BindMode::Top => Ok(occ.to_string()),
             BindMode::Fresh => {
+                self.check_shadow(occ, loc, true);
                 let u = self.fresh(occ);
                 if self.locals.is_empty() {
                     self.push();
@@ -3226,6 +3303,7 @@ impl<'a> Renamer<'a> {
                             msg: format!("Conflicting definitions for ‘{name}’"),
                         });
                     }
+                    self.check_shadow(name, *loc, false);
                     let u = self.fresh(name);
                     if track_local {
                         group_uniques.insert(u.clone());
@@ -3240,6 +3318,7 @@ impl<'a> Renamer<'a> {
                                 msg: format!("Conflicting definitions for ‘{v}’"),
                             });
                         }
+                        self.check_shadow(&v, loc, false);
                         let u = self.fresh(&v);
                         if track_local {
                             group_uniques.insert(u.clone());
@@ -4992,7 +5071,21 @@ impl<'a> Renamer<'a> {
                     let mut with_subs = e.clone();
                     with_subs.subs = match subs {
                         Subs::None => Vec::new(),
-                        Subs::All => self.children_in_scope(&e),
+                        Subs::All => {
+                            let all = self.children_in_scope(&e);
+                            if all.is_empty() {
+                                warnings.push((
+                                    loc,
+                                    format!(
+                                        "The export item ‘{}(..)’ suggests that ‘{}’ has (in-scope) constructors or class methods, but it has none",
+                                        e.occ(),
+                                        e.occ()
+                                    ),
+                                    Warning::DodgyExports,
+                                ));
+                            }
+                            all
+                        }
                         Subs::AllPlus(extra) => {
                             let mut all = self.children_in_scope(&e);
                             warn_repeated_children(&all, extra, loc, warnings);
@@ -6374,6 +6467,7 @@ mod safe_haskell_rename_tests {
                 patsyns: BTreeMap::new(),
                 no_selectors: Vec::new(),
                 trust: Trust::Unsafe,
+                deprecations: BTreeMap::new(),
             },
         );
         let index = RenameIndex::default();

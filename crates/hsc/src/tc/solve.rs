@@ -4195,6 +4195,21 @@ impl Checker {
                         .is_some()
                     });
                     if ok {
+                        let loc = residual
+                            .iter()
+                            .find(|w| {
+                                self.defaulting_view(&w.pred)
+                                    .args
+                                    .iter()
+                                    .any(|a| matches!(self.metas.prune(a), Ty::Meta(x) if x == m))
+                            })
+                            .map(|w| w.loc)
+                            .unwrap_or_default();
+                        self.warnings.push((
+                            loc,
+                            format!("Defaulting type variable to type ‘{}’", self.show(&cand_ty)),
+                            crate::diagnostic::Warning::TypeDefaults,
+                        ));
                         self.metas.set_subst(m, Some(cand_ty));
                         progress = true;
                         break;

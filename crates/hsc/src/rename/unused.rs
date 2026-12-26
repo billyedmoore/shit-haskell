@@ -1053,6 +1053,7 @@ mod tests {
             patsyns: BTreeMap::new(),
             no_selectors: Vec::new(),
             trust: Default::default(),
+            deprecations: BTreeMap::new(),
         }
     }
 

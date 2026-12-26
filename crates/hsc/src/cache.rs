@@ -459,7 +459,7 @@ bin_enum!(EntKind { 0 => PatSyn, 1 => Var, 2 => Con, 3 => Field, 4 => Method, 5 
 bin_struct!(Entity { kind, global, subs, fields });
 bin_struct!(PatSynDef { params, names, pat, builder, arg_types });
 bin_enum!(Trust { 0 => Safe, 1 => Trustworthy, 2 => SafeInferred, 3 => Unsafe });
-bin_struct!(Iface { module, exports, fixities, patsyns, no_selectors, trust });
+bin_struct!(Iface { module, exports, fixities, patsyns, no_selectors, trust, deprecations });
 
 bin_struct!(Pred { class, args });
 bin_enum!(Ty {
@@ -636,7 +636,7 @@ pub fn apply(env: &mut Env, kinds: &mut EnvMap<Kind>, d: EnvDelta) {
 
 // ----- entries ---------------------------------------------------------------------------
 
-const MAGIC: &str = "hsc-module-cache 31";
+const MAGIC: &str = "hsc-module-cache 32";
 const CORE_MAGIC: &str = "hsc-module-core 1";
 
 /// Cached module metadata (everything needed to typecheck downstream modules without decoding
