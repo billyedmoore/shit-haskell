@@ -164,10 +164,45 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             int_value(m, i64::from(ia == ib))
         }
         "makeStableName#" => {
-            let v = m.args[0];
-            let _ = v;
-            let n = int_value(m, 1);
-            state_pair_rooted(m, n)
+            let mut v = m.args[0];
+            for _ in 0..64 {
+                if v != 0 && heap::tag_of(v) == 0 && heap::kind_of(m.heap_get(v, 0)) == kind::IND {
+                    v = m.heap_get(v, 1);
+                } else {
+                    break;
+                }
+            }
+            m.args[0] = v;
+            let existing = if super::smp::is_active() {
+                super::smp::lookup_stable_name(v)
+            } else {
+                let target = heap::untag(v);
+                m.stable_names
+                    .iter()
+                    .find(|(obj, _)| heap::untag(*obj) == target)
+                    .map(|(_, sn)| *sn)
+            };
+            let sn = if let Some(sn) = existing {
+                sn
+            } else {
+                let p = m.alloc(2);
+                let v = m.args[0];
+                let id = (m.stable_names.len() as i64) + 1;
+                m.heap_set(p, heap::header(kind::INT, 1, 0));
+                m.heap_set(p + 8, id as Word);
+                let sn = heap::tag_ptr(p, 1);
+                if super::smp::is_active() {
+                    super::smp::insert_stable_name(v, sn)
+                } else {
+                    m.stable_names.push((v, sn));
+                    sn
+                }
+            };
+            state_pair_rooted(m, sn)
+        }
+        "stableNameToInt#" => {
+            let v = force_arg(m, 0)?;
+            int_value(m, m.heap_get(v, 1) as i64)
         }
         // Weak pointers are never collected here, so a finalizer runs only when the program
         // finalizes the pointer (`finalizeWeak#`, as `finalizeForeignPtr` does). A weak object is

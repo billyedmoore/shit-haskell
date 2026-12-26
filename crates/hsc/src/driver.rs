@@ -3751,6 +3751,7 @@ impl Driver {
         self.checker.liberal_type_synonyms = exts.is_on("LiberalTypeSynonyms");
         self.checker.undecidable_superclasses = exts.is_on("UndecidableSuperClasses");
         self.checker.extended_default_rules = exts.is_on("ExtendedDefaultRules");
+        self.checker.unlifted_ffi_types = exts.is_on("UnliftedFFITypes");
         self.checker.overloaded_lists = exts.is_on("OverloadedLists");
         self.checker.monomorphism_restriction = exts.is_on("MonomorphismRestriction");
         self.checker.mono_local_binds = exts.is_on("MonoLocalBinds");

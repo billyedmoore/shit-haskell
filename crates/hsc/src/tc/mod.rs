@@ -190,6 +190,7 @@ pub struct Checker {
     pub liberal_type_synonyms: bool,
     pub undecidable_superclasses: bool,
     pub extended_default_rules: bool,
+    pub unlifted_ffi_types: bool,
     /// The current module's explicit default types, including an empty list.
     pub numeric_defaults: Option<Vec<Ty>>,
     /// OverloadedLists: list literals, sequences and list patterns go through `IsList`.
@@ -358,6 +359,7 @@ impl Checker {
             liberal_type_synonyms: false,
             undecidable_superclasses: false,
             extended_default_rules: false,
+            unlifted_ffi_types: false,
             numeric_defaults: None,
             overloaded_lists: false,
             newtype_deriving: false,

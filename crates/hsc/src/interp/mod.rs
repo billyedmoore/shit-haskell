@@ -126,6 +126,8 @@ pub struct Runtime {
     pub prog_name: String,
     /// The stable pointers: a StablePtr# is the index of its cell here (0 is no pointer).
     pub stable: RefCell<Vec<Option<Cell>>>,
+    /// Stable name table: `(target_cell, stable_name_cell)` pairs for `makeStableName#`.
+    pub stable_names: RefCell<Vec<(Cell, Cell)>>,
     /// The weak pointers' states, by the index a weak value carries (see `prims_ghc`).
     pub weaks: RefCell<Vec<crate::ccall::WeakState>>,
     /// The constructor of `Ratio` in this program: the mini Prelude's or the real base's.
@@ -330,6 +332,7 @@ impl Runtime {
             index: prog.index,
             prog_name,
             stable: RefCell::new(vec![None]),
+            stable_names: RefCell::new(Vec::new()),
             weaks: RefCell::new(Vec::new()),
             ffi_slots: RefCell::new(std::collections::HashMap::new()),
             ratio_con: if prog_has_real_base { "GHC.Internal.Real.:%" } else { "Base.:%" },

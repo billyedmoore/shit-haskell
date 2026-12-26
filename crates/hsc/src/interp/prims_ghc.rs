@@ -1009,6 +1009,19 @@ fn call_state(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
             (Ok(x), Ok(y)) => Ok(b(x == y)),
             (Err(e), _) | (_, Err(e)) => Err(e),
         },
+        "makeStableName#" => {
+            let mut table = rt.stable_names.borrow_mut();
+            let sn_cell = if let Some((_, existing)) = table.iter().find(|(obj, _)| cells_ptr_eq(obj, &args[0])) {
+                existing.clone()
+            } else {
+                let id = table.len() as i64 + 1;
+                let cell = Rc::new(RefCell::new(Thunk::Done(Value::Int(id))));
+                table.push((args[0].clone(), cell.clone()));
+                cell
+            };
+            Ok(pair_cells_value(unit_cell(), sn_cell))
+        }
+        "stableNameToInt#" => int(rt, &args[0]).map(Value::Int),
 
         // ----- byte arrays and addresses: a pointer is a view of its array's buffer -----
         "mutableByteArrayContents#" | "byteArrayContents#" => match rt.force(&args[0]) {

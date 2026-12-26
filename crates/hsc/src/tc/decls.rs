@@ -1900,6 +1900,216 @@ impl Checker {
         'i'
     }
 
+    /// Follows type synonyms and `newtype` wrappers (never regular `data` types) to expose the
+    /// underlying representation type for FFI type validation.
+    fn ffi_unwrap_newtypes(&self, ty: &Ty) -> Ty {
+        let mut t = ty.clone();
+        for _ in 0..16 {
+            t = self.normalize(&t);
+            let (head, raw_args) = t.split_apps();
+            let Ty::Con(name) = head.clone() else { return t };
+            if Self::is_ffi_io(&name) {
+                return t;
+            }
+            let app_args: Vec<Ty> = raw_args.into_iter().cloned().collect();
+            let Some(info) = self.env.tycons.get(&name) else { return t };
+            if info.cons.len() != 1 {
+                return t;
+            }
+            let Some(dc) = self.env.datacons.get(&info.cons[0]) else { return t };
+            if !dc.newtype || dc.arity != 1 || dc.scheme.nvars as usize != app_args.len() {
+                return t;
+            }
+            let Some((field, _)) = dc.scheme.ty.as_fun() else { return t };
+            t = if dc.scheme.nvars == 0 {
+                field.clone()
+            } else {
+                super::types::subst_gen(field, &app_args)
+            };
+        }
+        t
+    }
+
+    fn is_ffi_boxed_basic(name: &str) -> bool {
+        matches!(
+            name,
+            "GHC.Types.Char"
+                | "GHC.Types.Int"
+                | "GHC.Types.Word"
+                | "GHC.Types.Float"
+                | "GHC.Types.Double"
+                | "GHC.Types.Bool"
+                | "GHC.Internal.Int.Int8"
+                | "GHC.Internal.Int.Int16"
+                | "GHC.Internal.Int.Int32"
+                | "GHC.Internal.Int.Int64"
+                | "GHC.Int.Int8"
+                | "GHC.Int.Int16"
+                | "GHC.Int.Int32"
+                | "GHC.Int.Int64"
+                | "GHC.Internal.Word.Word8"
+                | "GHC.Internal.Word.Word16"
+                | "GHC.Internal.Word.Word32"
+                | "GHC.Internal.Word.Word64"
+                | "GHC.Word.Word8"
+                | "GHC.Word.Word16"
+                | "GHC.Word.Word32"
+                | "GHC.Word.Word64"
+                | "GHC.Internal.Ptr.Ptr"
+                | "GHC.Internal.Ptr.FunPtr"
+                | "GHC.Ptr.Ptr"
+                | "GHC.Ptr.FunPtr"
+                | "GHC.Internal.Stable.StablePtr"
+                | "GHC.Stable.StablePtr"
+                | "Base.Int"
+                | "Base.Char"
+                | "Base.Double"
+                | "Base.Float"
+                | "Base.Bool"
+        )
+    }
+
+    fn is_ffi_unlifted_scalar(name: &str) -> bool {
+        matches!(
+            name,
+            "GHC.Prim.Char#"
+                | "GHC.Prim.Int#"
+                | "GHC.Prim.Word#"
+                | "GHC.Prim.Int8#"
+                | "GHC.Prim.Int16#"
+                | "GHC.Prim.Int32#"
+                | "GHC.Prim.Int64#"
+                | "GHC.Prim.Word8#"
+                | "GHC.Prim.Word16#"
+                | "GHC.Prim.Word32#"
+                | "GHC.Prim.Word64#"
+                | "GHC.Prim.Float#"
+                | "GHC.Prim.Double#"
+                | "GHC.Prim.Addr#"
+                | "GHC.Prim.StablePtr#"
+        )
+    }
+
+    fn is_ffi_unlifted_arg_only(name: &str) -> bool {
+        matches!(
+            name,
+            "GHC.Prim.ByteArray#"
+                | "GHC.Prim.MutableByteArray#"
+                | "GHC.Prim.Array#"
+                | "GHC.Prim.MutableArray#"
+                | "GHC.Prim.SmallArray#"
+                | "GHC.Prim.SmallMutableArray#"
+                | "GHC.Prim.ArrayArray#"
+                | "GHC.Prim.MutableArrayArray#"
+                | "GHC.Prim.MutVar#"
+                | "GHC.Prim.MVar#"
+                | "GHC.Prim.IOPort#"
+                | "GHC.Prim.TVar#"
+                | "GHC.Prim.ThreadId#"
+                | "GHC.Prim.Weak#"
+                | "GHC.Prim.StableName#"
+                | "GHC.Prim.State#"
+        )
+    }
+
+    fn is_ffi_unit(name: &str) -> bool {
+        matches!(name, "Builtin.()" | "GHC.Tuple.()" | "GHC.Tuple.Prim.()")
+    }
+
+    fn is_ffi_io(name: &str) -> bool {
+        matches!(name, "GHC.Types.IO" | "GHC.Internal.Types.IO")
+    }
+
+    fn is_ffi_ptr(name: &str) -> bool {
+        matches!(name, "GHC.Internal.Ptr.Ptr" | "GHC.Ptr.Ptr")
+    }
+
+    fn is_ffi_funptr(name: &str) -> bool {
+        matches!(name, "GHC.Internal.Ptr.FunPtr" | "GHC.Ptr.FunPtr")
+    }
+
+    fn check_ffi_arg(&self, ty: &Ty, allow_unlifted_heap: bool) -> TR<()> {
+        let t = self.ffi_unwrap_newtypes(ty);
+        let (head, _) = t.split_apps();
+        if let Ty::Con(name) = head {
+            if Self::is_ffi_boxed_basic(name) {
+                return Ok(());
+            }
+            if Self::is_ffi_unlifted_scalar(name) || (allow_unlifted_heap && Self::is_ffi_unlifted_arg_only(name)) {
+                if self.unlifted_ffi_types {
+                    return Ok(());
+                }
+                return self.err(format!(
+                    "Unacceptable argument type in foreign declaration:\n  ‘{}’ cannot be marshalled in a foreign call without UnliftedFFITypes",
+                    super::types::unqualify(name)
+                ));
+            }
+            return self.err(format!(
+                "Unacceptable argument type in foreign declaration:\n  ‘{}’ cannot be marshalled in a foreign call",
+                super::types::unqualify(name)
+            ));
+        }
+        self.err("Unacceptable argument type in foreign declaration")
+    }
+
+    fn check_ffi_result_val(&self, ty: &Ty) -> TR<()> {
+        let t = self.ffi_unwrap_newtypes(ty);
+        let (head, _) = t.split_apps();
+        if let Ty::Con(name) = head {
+            if Self::is_ffi_unit(name) || Self::is_ffi_boxed_basic(name) {
+                return Ok(());
+            }
+            if Self::is_ffi_unlifted_scalar(name) {
+                if self.unlifted_ffi_types {
+                    return Ok(());
+                }
+                return self.err(format!(
+                    "Unacceptable result type in foreign declaration:\n  ‘{}’ cannot be marshalled in a foreign call without UnliftedFFITypes",
+                    super::types::unqualify(name)
+                ));
+            }
+            return self.err(format!(
+                "Unacceptable result type in foreign declaration:\n  ‘{}’ cannot be marshalled in a foreign call",
+                super::types::unqualify(name)
+            ));
+        }
+        self.err("Unacceptable result type in foreign declaration")
+    }
+
+    fn check_ffi_result(&self, ty: &Ty) -> TR<()> {
+        let t = self.ffi_unwrap_newtypes(ty);
+        let (head, args) = t.split_apps();
+        if let Ty::Con(name) = head {
+            if Self::is_ffi_io(name) && args.len() == 1 {
+                return self.check_ffi_result_val(args[0]);
+            }
+            if name.starts_with("Builtin.(#") && self.unlifted_ffi_types {
+                return Ok(());
+            }
+        }
+        self.check_ffi_result_val(&t)
+    }
+
+    fn check_ffi_fun_type(&self, ty: &Ty, allow_unlifted_heap: bool) -> TR<()> {
+        let mut cur = self.ffi_unwrap_newtypes(ty);
+        while let Some((a, r)) = cur.as_fun() {
+            self.check_ffi_arg(a, allow_unlifted_heap)?;
+            cur = self.ffi_unwrap_newtypes(r);
+        }
+        self.check_ffi_result(&cur)
+    }
+
+    fn ffi_types_equiv(&self, a: &Ty, b: &Ty) -> bool {
+        let a = self.ffi_unwrap_newtypes(a);
+        let b = self.ffi_unwrap_newtypes(b);
+        match (&a, &b) {
+            (Ty::Con(x), Ty::Con(y)) => x == y,
+            (Ty::Gen(x), Ty::Gen(y)) => x == y,
+            (Ty::App(f1, a1), Ty::App(f2, a2)) => self.ffi_types_equiv(f1, f2) && self.ffi_types_equiv(a1, a2),
+            _ => a == b,
+        }
+    }
+
     /// `foreign export ccall "sym" f :: T`: the binding `M.$fexport:<args>><result>:<sym>` (see
     /// `crate::core::foreign_export`) takes the C arguments as the runtime gives a C call's raw
     /// results (boxed here like a foreign import's result) and applies `f` to them, and the state
@@ -1907,6 +2117,9 @@ impl Checker {
     fn foreign_export(&mut self, key: &str, entity: Option<&str>, ty: &Type) -> TR<()> {
         let loc = self.loc;
         let scheme = self.sig_scheme(ty, &[])?;
+        if !scheme.preds.is_empty() {
+            return self.err("Unacceptable type in foreign export: constraints are not allowed");
+        }
         let Some(var_scheme) = self.lookup_var(key) else {
             return self.err(format!("The foreign export names ‘{}’, which is not defined", super::types::unqualify(key)));
         };
@@ -1917,6 +2130,7 @@ impl Checker {
             err.msg.push_str(&format!("\nWhen checking the foreign export of ‘{}’", super::types::unqualify(key)));
             err
         })?;
+        self.check_ffi_fun_type(&declared, false)?;
         let mut arg_tys = Vec::new();
         let mut result = declared.clone();
         while let Some((a, r)) = result.as_fun() {
@@ -2043,6 +2257,58 @@ impl Checker {
                 }
                 crate::syntax::extensions::SafeMode::Trustworthy
                 | crate::syntax::extensions::SafeMode::Unsafe => {}
+            }
+        }
+        let is_dynamic = entity.is_some_and(|e| {
+            e.split_whitespace().filter(|w| !w.starts_with('%')).eq(["dynamic"])
+        });
+        if !is_prim {
+            self.loc = ty.loc();
+            if !scheme.preds.is_empty() {
+                return self.err("Unacceptable type in foreign declaration: constraints are not allowed");
+            }
+            if prim.starts_with('&') {
+                let unwrapped = self.ffi_unwrap_newtypes(&body);
+                let ok = unwrapped.as_fun().is_none()
+                    && matches!(unwrapped.split_apps().0, Ty::Con(c) if Self::is_ffi_ptr(c) || Self::is_ffi_funptr(c) || (self.unlifted_ffi_types && c == "GHC.Prim.Addr#"));
+                if !ok {
+                    return self.err("Unacceptable type in foreign declaration: address import must have type Ptr a or FunPtr a");
+                }
+            } else if is_wrapper {
+                let unwrapped = self.ffi_unwrap_newtypes(&body);
+                let Some((cb_ty, res_ty)) = unwrapped.as_fun() else {
+                    return self.err("Unacceptable type in foreign declaration: wrapper import must have type (ft -> IO (FunPtr ft))");
+                };
+                let res_u = self.ffi_unwrap_newtypes(res_ty);
+                let (res_head, res_args) = res_u.split_apps();
+                let Some(inner) = (matches!(res_head, Ty::Con(c) if Self::is_ffi_io(c)) && res_args.len() == 1).then(|| res_args[0]) else {
+                    return self.err("Unacceptable type in foreign declaration: wrapper import must return IO (FunPtr ft)");
+                };
+                let inner_u = self.ffi_unwrap_newtypes(inner);
+                let (fp_head, fp_args) = inner_u.split_apps();
+                let Some(fp_ty) = (matches!(fp_head, Ty::Con(c) if Self::is_ffi_funptr(c)) && fp_args.len() == 1).then(|| fp_args[0]) else {
+                    return self.err("Unacceptable type in foreign declaration: wrapper import must return IO (FunPtr ft)");
+                };
+                if !self.ffi_types_equiv(cb_ty, fp_ty) {
+                    return self.err("Unacceptable type in foreign declaration: wrapper callback type does not match FunPtr target");
+                }
+                self.check_ffi_fun_type(cb_ty, false)?;
+            } else if is_dynamic {
+                let unwrapped = self.ffi_unwrap_newtypes(&body);
+                let Some((arg0, rest)) = unwrapped.as_fun() else {
+                    return self.err("Unacceptable type in foreign declaration: dynamic import must have type (FunPtr ft -> ft)");
+                };
+                let arg0_u = self.ffi_unwrap_newtypes(arg0);
+                let (fp_head, fp_args) = arg0_u.split_apps();
+                let Some(fp_ty) = (matches!(fp_head, Ty::Con(c) if Self::is_ffi_funptr(c)) && fp_args.len() == 1).then(|| fp_args[0]) else {
+                    return self.err("Unacceptable type in foreign declaration: dynamic import first argument must be a FunPtr");
+                };
+                if !self.ffi_types_equiv(fp_ty, rest) {
+                    return self.err("Unacceptable type in foreign declaration: dynamic import FunPtr target does not match result function type");
+                }
+                self.check_ffi_fun_type(fp_ty, false)?;
+            } else {
+                self.check_ffi_fun_type(&body, true)?;
             }
         }
         let total = arity + usize::from(io);
