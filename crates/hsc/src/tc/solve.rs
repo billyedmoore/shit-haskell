@@ -3501,6 +3501,53 @@ impl Checker {
         }
     }
 
+    /// Rejects pattern binders whose type has a representation-polymorphic `TYPE r` kind
+    /// (GHC-55287: a representation-polymorphic binder does not have a fixed RuntimeRep).
+    pub(super) fn check_fixed_runtime_rep_binder(&mut self, ty: &Ty, loc: super::Loc) -> TR<()> {
+        let t = self.metas.zonk(ty);
+        let (head, args) = t.split_apps();
+        if !args.is_empty() {
+            return Ok(());
+        }
+        let Ty::Skol(id, _) = head else {
+            return Ok(());
+        };
+        let Some(k_ty) = self.skol_kind_tys.get(id).cloned() else {
+            return Ok(());
+        };
+        let k_norm = self.normalize(&self.metas.zonk(&k_ty));
+        let (k_head, k_args) = k_norm.split_apps();
+        let is_type_con = matches!(
+            k_head,
+            Ty::Con(c)
+                if matches!(
+                    c.as_str(),
+                    "GHC.Prim.TYPE"
+                        | "GHC.Types.TYPE"
+                        | "GHC.Exts.TYPE"
+                        | "GHC.Internal.Types.TYPE"
+                        | "GHC.Internal.Prim.TYPE"
+                )
+        );
+        if !is_type_con || k_args.len() != 1 {
+            return Ok(());
+        }
+        let k_tag = self.ty_to_kind_tag(&k_norm);
+        if runtime_rep_of_kind_tag(&k_tag).is_some() {
+            return Ok(());
+        }
+        if matches!(self.skol_rep_from_givens(&t), Some(TypeRep::Concrete(_))) {
+            return Ok(());
+        }
+        let shown = self.show(&t);
+        Err(super::TcError {
+            loc,
+            msg: format!(
+                "A representation-polymorphic type is not allowed here:\n  Binder has type ‘{shown}’ with non-fixed runtime representation"
+            ),
+        })
+    }
+
     /// Classifies a type's `RuntimeRep` for matching `TYPE <rep>`-indexed instance heads:
     /// concrete rep (`"BoxedRep Lifted"`, `"BoxedRep Unlifted"`, `"IntRep"`, ...), known
     /// incompatible (levity-polymorphic `TYPE r` or non-`TYPE` kind), or open/unknown.

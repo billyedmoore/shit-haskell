@@ -3220,6 +3220,7 @@ impl Checker {
         }
         match p {
             Pat::Var(name, loc) => {
+                self.check_fixed_runtime_rep_binder(ty, *loc)?;
                 self.vars.insert(name.clone(), Scheme::mono(ty.clone()));
                 let tree = track.then(|| PatUsageTree::Var {
                     name: name.clone(),
@@ -3228,6 +3229,7 @@ impl Checker {
                 Ok((CPat::Var(name.clone()), tree))
             }
             Pat::Wild(loc) => {
+                self.check_fixed_runtime_rep_binder(ty, *loc)?;
                 let tree = track.then_some(PatUsageTree::Wild { loc: *loc });
                 Ok((CPat::Wild, tree))
             }

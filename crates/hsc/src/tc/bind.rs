@@ -1145,7 +1145,20 @@ impl Checker {
                     }
                     let k_ty = subst_gen(&k_raw, &vals);
                     self.skol_kinds.insert(sk_id, self.ty_to_kind_tag(&k_ty));
-                    if super::convert::is_applied_data_kind(&k_ast) {
+                    let is_type_rep_kind = matches!(
+                        k_ty.split_apps(),
+                        (Ty::Con(c), args)
+                            if args.len() == 1
+                                && matches!(
+                                    c.as_str(),
+                                    "GHC.Prim.TYPE"
+                                        | "GHC.Types.TYPE"
+                                        | "GHC.Exts.TYPE"
+                                        | "GHC.Internal.Types.TYPE"
+                                        | "GHC.Internal.Prim.TYPE"
+                                )
+                    );
+                    if super::convert::is_applied_data_kind(&k_ast) || is_type_rep_kind {
                         self.skol_kind_tys.insert(sk_id, k_ty);
                     }
                 }
