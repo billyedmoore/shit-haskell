@@ -632,7 +632,7 @@ impl Checker {
                     Some(m) => format!("{m}.{}", name.name),
                     None => format!("{}.{}", self.module, name.name),
                 };
-                self.tycon_roles.insert(key, roles.clone());
+                self.env.tycon_roles.insert(key, roles.clone());
             }
         }
 

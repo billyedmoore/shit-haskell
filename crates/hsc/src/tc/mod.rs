@@ -281,9 +281,6 @@ pub struct Checker {
     pub(super) in_pat_bind: bool,
     /// Nesting depth of lazy (`~pat`) patterns: existential constructors are rejected inside `~`.
     pub(super) lazy_pat_depth: u32,
-    /// Explicit role annotations (`type role T r1 r2 ...`) collected across modules, plus
-    /// wired-in/boot-library role annotations.
-    pub tycon_roles: HashMap<String, Vec<crate::syntax::ast::Role>>,
     /// Transitive import closure of the module currently being checked (including the module
     /// itself), used to isolate instances per GHC's module-scoped visibility rules. `None`
     /// means no module filtering (e.g. standalone unit tests checking a single module directly).
@@ -412,7 +409,6 @@ impl Checker {
             existential_skols: Vec::new(),
             in_pat_bind: true,
             lazy_pat_depth: 0,
-            tycon_roles: HashMap::new(),
             visible_modules: None,
             all_instances_visible: false,
             flatten_depth: 0,
@@ -1805,7 +1801,7 @@ Expected: {e}
             ("GHC.Internal.TH.Syntax.Code", &[R, N]),
         ];
         for (name, roles) in entries {
-            self.tycon_roles.insert((*name).to_string(), roles.to_vec());
+            self.env.tycon_roles.insert((*name).to_string(), roles.to_vec());
         }
     }
 

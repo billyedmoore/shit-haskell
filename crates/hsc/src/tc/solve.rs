@@ -4506,13 +4506,21 @@ impl Checker {
 
     /// Returns the role of parameter `idx` of `tycon`, honouring explicit `type role`
     /// annotations and inferring roles from constructor definitions when unannotated.
+    /// Returns the resolved roles (explicit annotation or inferred) for all parameters of `tycon`.
+    pub fn resolved_tycon_roles(&self, tycon: &str, arity: usize) -> Vec<Role> {
+        let mut visiting = HashSet::new();
+        (0..arity)
+            .map(|i| self.tycon_param_role(tycon, i, &mut visiting))
+            .collect()
+    }
+
     fn tycon_param_role(
         &self,
         tycon: &str,
         idx: usize,
         visiting: &mut HashSet<(String, usize)>,
     ) -> Role {
-        if let Some(roles) = self.tycon_roles.get(tycon) {
+        if let Some(roles) = self.env.tycon_roles.get(tycon) {
             if let Some(&r) = roles.get(idx) {
                 if r != Role::Infer {
                     return r;
@@ -6368,8 +6376,8 @@ mod application_contraction_tests {
     #[test]
     fn improve_quantified_resolves_nominal_coercible_partner_through_abstract_newtype() {
         let mut tc = Checker::new();
-        tc.tycon_roles.insert("M.HashMap".into(), vec![Role::Nominal, Role::Representational]);
-        tc.tycon_roles.insert("M.AbsParser".into(), vec![Role::Representational]);
+        tc.env.tycon_roles.insert("M.HashMap".into(), vec![Role::Nominal, Role::Representational]);
+        tc.env.tycon_roles.insert("M.AbsParser".into(), vec![Role::Representational]);
         tc.env.tycons.insert(
             "M.AbsParser".into(),
             super::super::env::TyConInfo {

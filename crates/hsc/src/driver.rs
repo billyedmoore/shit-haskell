@@ -2234,7 +2234,13 @@ impl Driver {
         classes.extend(reached);
         let table = crate::th::reify_table(before, &m.name, &imported, classes, first);
         let lookup_data = crate::rename::splice_scope(m, before, exts, &self.ifaces);
-        let setup = crate::th::splice_setup(&exts.names(), &self.splice_fixities(before, &m.name, &imported), &lookup_data, first);
+        let setup = crate::th::splice_setup(
+            &exts.names(),
+            &self.splice_fixities(before, &m.name, &imported),
+            &self.splice_roles(before, &m.name, &imported),
+            &lookup_data,
+            first,
+        );
         let smod = crate::th::decl_splices_module(m, before.to_vec(), &expanded_splices, table, setup, &path.display().to_string());
         let mark = self.binds.len();
         let user_module = self.checker.user_module;
@@ -3543,6 +3549,58 @@ impl Driver {
         out
     }
 
+    /// The resolved roles (explicit annotations and inferred roles) for local and imported types
+    /// that a splice may query via `reifyRoles`.
+    fn splice_roles(
+        &self,
+        own: &[Decl],
+        module: &str,
+        imported: &[(String, crate::syntax::ast::DataDecl)],
+    ) -> Vec<(String, String, Vec<crate::syntax::ast::Role>)> {
+        let mut out = Vec::new();
+        let mut local_annots: HashMap<String, Vec<crate::syntax::ast::Role>> = HashMap::new();
+        let mut local_datas: Vec<(String, usize)> = Vec::new();
+        fn walk(
+            ds: &[Decl],
+            annots: &mut HashMap<String, Vec<crate::syntax::ast::Role>>,
+            datas: &mut Vec<(String, usize)>,
+        ) {
+            for d in ds {
+                match d {
+                    Decl::RoleAnnotation { name, roles, .. } => {
+                        annots.insert(name.name.clone(), roles.clone());
+                    }
+                    Decl::Data(dd) => {
+                        datas.push((dd.name.clone(), dd.tyvars.len()));
+                    }
+                    Decl::Many(inner) => walk(inner, annots, datas),
+                    _ => {}
+                }
+            }
+        }
+        walk(own, &mut local_annots, &mut local_datas);
+        for (name, arity) in local_datas {
+            let key = format!("{module}.{name}");
+            let mut roles = self.checker.resolved_tycon_roles(&key, arity);
+            if let Some(annot) = local_annots.get(&name) {
+                for (i, &r) in annot.iter().enumerate() {
+                    if r != crate::syntax::ast::Role::Infer {
+                        if let Some(slot) = roles.get_mut(i) {
+                            *slot = r;
+                        }
+                    }
+                }
+            }
+            out.push((module.to_string(), name, roles));
+        }
+        for (m, dd) in imported {
+            let key = format!("{m}.{}", dd.name);
+            let roles = self.checker.resolved_tycon_roles(&key, dd.tyvars.len());
+            out.push((m.clone(), dd.name.clone(), roles));
+        }
+        out
+    }
+
     /// The expression splices of a module. Those after a declaration splice may refer to the
     /// declarations of the groups before it (the first `groups_end`): they are compiled with
     /// those, under the module's own name.
@@ -3624,7 +3682,13 @@ impl Driver {
         let mut classes = self.quoted_classes(&bodies, &m.imports, &m.name, &earlier, &bind_names);
         classes.extend(reached);
         let table = crate::th::reify_table(&earlier, &m.name, &imported, classes, first);
-        let setup = crate::th::splice_setup(&exts.names(), &self.splice_fixities(&earlier, &m.name, &imported), &lookup_data, first);
+        let setup = crate::th::splice_setup(
+            &exts.names(),
+            &self.splice_fixities(&earlier, &m.name, &imported),
+            &self.splice_roles(&earlier, &m.name, &imported),
+            &lookup_data,
+            first,
+        );
         let mut smod = crate::th::splice_module(m, &splices, &name, table, setup, &path.display().to_string());
         let earlier_len = earlier.len();
         smod.decls.splice(0..0, earlier);

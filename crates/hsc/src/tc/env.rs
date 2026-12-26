@@ -685,4 +685,6 @@ pub struct Env {
     pub values: EnvMap<Scheme>,
     /// Record field name to (constructor, position) pairs.
     pub fields: EnvMap<Vec<(String, usize)>>,
+    /// Explicit role annotations (`type role T r1 r2 ...`) by global type constructor name.
+    pub tycon_roles: EnvMap<Vec<crate::syntax::ast::Role>>,
 }

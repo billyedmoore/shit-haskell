@@ -451,6 +451,7 @@ pub fn decl_splices_module(m: &Module, before: Vec<Decl>, splices: &[Splice], ta
 pub fn splice_setup(
     exts: &[String],
     fixities: &[(String, String, crate::syntax::ast::Assoc, u8)],
+    roles: &[(String, String, Vec<crate::syntax::ast::Role>)],
     lookup_data: &str,
     loc: Loc,
 ) -> Expr {
@@ -479,9 +480,35 @@ pub fn splice_setup(
             .collect(),
         loc,
     );
+    let role_list = Expr::List(
+        roles
+            .iter()
+            .map(|(m, name, rs)| {
+                let r_exprs = rs
+                    .iter()
+                    .map(|r| {
+                        syn(match r {
+                            crate::syntax::ast::Role::Nominal => "NominalR",
+                            crate::syntax::ast::Role::Representational => "RepresentationalR",
+                            crate::syntax::ast::Role::Phantom => "PhantomR",
+                            crate::syntax::ast::Role::Infer => "InferR",
+                        })
+                    })
+                    .collect();
+                Expr::Tuple(vec![Some(str(m)), Some(str(name)), Some(Expr::List(r_exprs, loc))], loc)
+            })
+            .collect(),
+        loc,
+    );
     let write = |var: &str, v: Expr| app(app(th_var("GHC.Internal.IORef", "writeIORef", loc), th_var("GHC.Internal.TH.Syntax", var, loc)), v);
     let then = |a: Expr, b: Expr| app(app(th_var("GHC.Internal.Base", ">>", loc), a), b);
-    then(write("hscExtensions", names), then(write("hscFixities", fix), write("hscLookupData", str(lookup_data))))
+    then(
+        write("hscExtensions", names),
+        then(
+            write("hscFixities", fix),
+            then(write("hscRoles", role_list), write("hscLookupData", str(lookup_data))),
+        ),
+    )
 }
 
 /// The type names quoted (`''T`) in the splices: the types of other modules `reify` may be asked about.
