@@ -636,13 +636,24 @@ impl Checker {
         }
 
         // Equations: closed families in order, then the instances of open families.
+        let local_cons = self.build_local_cons(decls);
         for (d, _) in &family_decls {
             if let Decl::TypeFamily { name, equations: Some(eqs), .. } = d {
                 let key = format!("{}.{name}", self.module);
                 for e in eqs {
                     // A closed family's equations are written with its own name.
                     let _ = name;
-                    if let Err(err) = self.add_family_equation(&key, &e.args, &e.rhs, e.loc) {
+                    let (var_kinds, implicit_kinds) =
+                        self.infer_family_equation_kinds(&key, &e.args, &e.rhs, e.loc, &local_cons);
+                    if let Err(err) = self.add_family_equation_kinded(
+                        &key,
+                        &e.args,
+                        &e.rhs,
+                        e.loc,
+                        false,
+                        &var_kinds,
+                        implicit_kinds,
+                    ) {
                         self.record_error(err);
                     }
                 }
@@ -662,7 +673,6 @@ impl Checker {
                 _ => {}
             }
         }
-        let local_cons = self.build_local_cons(decls);
         for (d, default, inst) in instance_eqs {
             if let Decl::TypeInstance { name, equation, .. } = d {
                 let key = global_tycon_name(name);

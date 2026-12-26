@@ -643,14 +643,29 @@ impl Checker {
                     Match::Stuck => result = Match::Stuck,
                 }
             }
-            // A variable whose kind the instance fixes matches types of that kind only
-            // (`MkLink (sym :> sub)` with `sym :: Symbol` is not `MkLink (QueryParam' .. :> sub)`).
+            // A variable whose kind the equation/instance fixes matches types of that kind only
+            // (`MkLink (sym :> sub)` with `sym :: Symbol` is not `MkLink (QueryParam' .. :> sub)`,
+            // and `f :@@: _ = f` with `f :: Type` must not match `f :: a -> b` or polymorphic `f :: k`).
             if matches!(result, Match::Yes) {
+                let kind_refined_closed = info.closed && !eqn.implicit_kinds.is_empty();
                 for (k, t) in eqn.var_kinds.iter().zip(&sub) {
                     if let (Some(want), Some(t)) = (k, t) {
-                        if self.var_kind_name(t).is_some_and(|have| !same_kind(&have, want)) {
-                            result = Match::No;
-                            break;
+                        match self.var_kind_name(t) {
+                            Some(have) => match match_kind(&have, want) {
+                                Match::Yes => {}
+                                Match::No => {
+                                    result = Match::No;
+                                    break;
+                                }
+                                Match::Stuck if kind_refined_closed => {
+                                    result = Match::Stuck;
+                                }
+                                Match::Stuck => {}
+                            },
+                            None if kind_refined_closed => {
+                                result = Match::Stuck;
+                            }
+                            None => {}
                         }
                     }
                 }
