@@ -1115,7 +1115,15 @@ impl Checker {
                 Ok(Kind::Star)
             }
             Type::List(e, _) => {
-                self.expect_type(e, vars, kvars, local_cons, loc)?;
+                let k = self.kind_of(e, vars, kvars, local_cons, loc)?;
+                if !self.is_family_kind(&k) && self.kinds.unify(&k, &Kind::Star).is_err() {
+                    let shown = show(&self.kinds.zonk(&k));
+                    let head = type_head_name(e);
+                    return self.kind_err(
+                        loc,
+                        format!("Expected a lifted type ‘Type’, but ‘{head}’ has kind ‘{shown}’"),
+                    );
+                }
                 Ok(Kind::Star)
             }
             Type::Tuple(ts, _) => {
@@ -2086,9 +2094,9 @@ impl Checker {
                     for tv in &pd.dd.tyvars {
                         h98_vars.entry(tv.name.clone()).or_insert_with(|| self.kinds.fresh());
                     }
-                    self.check_data_fields(pd.dd, &mut h98_vars, &mut pd.kvars, &local_cons)
+                    self.check_data_fields(pd.dd, &mut h98_vars, &mut pd.kvars, &local_cons, true)
                 } else {
-                    self.check_data_fields(pd.dd, &mut pd.vars, &mut pd.kvars, &local_cons)
+                    self.check_data_fields(pd.dd, &mut pd.vars, &mut pd.kvars, &local_cons, false)
                 };
                 if let Err(err) = res {
                     self.record_error(err);
@@ -2282,7 +2290,14 @@ impl Checker {
         Ok(())
     }
 
-    fn check_data_fields(&mut self, dd: &DataDecl, vars: &mut TyVars, kvars: &mut TyVars, local_cons: &LocalCons<'_>) -> TR<()> {
+    fn check_data_fields(
+        &mut self,
+        dd: &DataDecl,
+        vars: &mut TyVars,
+        kvars: &mut TyVars,
+        local_cons: &LocalCons<'_>,
+        has_sig: bool,
+    ) -> TR<()> {
         for c in &dd.cons {
             // GADT constructors bind their own type variables independently of the data header.
             let mut cvars = if c.gadt_result.is_some() { HashMap::new() } else { vars.clone() };
@@ -2335,6 +2350,58 @@ impl Checker {
             }
             if let Some(r) = &c.gadt_result {
                 self.expect_type(r, &mut cvars, &mut ckvars, local_cons, c.loc)?;
+            }
+            if dd.newtype && !dd.type_data && (has_sig || dd.kind_sig.is_some()) {
+                let single_field = match &c.fields {
+                    ConFields::Positional(fs) if fs.len() == 1 => Some(&fs[0].ty),
+                    ConFields::Record(groups) if groups.len() == 1 && groups[0].0.len() == 1 => Some(&groups[0].1.ty),
+                    _ => None,
+                };
+                if let Some(f_ty) = single_field {
+                    let fk = self.kind_of(f_ty, &mut cvars, &mut ckvars, local_cons, c.loc)?;
+                    let res_k = if let Some(r) = &c.gadt_result {
+                        Some(self.kind_of(r, &mut cvars, &mut ckvars, local_cons, c.loc)?)
+                    } else {
+                        let full = format!("{}.{}", self.module, dd.name);
+                        self.kinds.tycons.get(&full).cloned().and_then(|mut dk| {
+                            dk = self.kinds.instantiate(&dk, &mut Vec::new());
+                            for _ in 0..dd.tyvars.len() {
+                                dk = self.kinds.instantiate_forall(&dk);
+                                match dk {
+                                    Kind::Arr(_, r) => dk = (*r).clone(),
+                                    _ => return None,
+                                }
+                            }
+                            Some(self.kinds.instantiate_forall(&dk))
+                        })
+                    };
+                    if let Some(res_k) = res_k {
+                        let is_erased_unboxed_tuple =
+                            (matches!(f_ty, Type::Tuple(..))
+                                || matches!(f_ty, Type::Con(q, _) if q.name == "()"))
+                                && matches!(
+                                    self.kinds.zonk(&res_k),
+                                    Kind::App(ref f, ref r)
+                                        if matches!(f.as_ref(), Kind::Con(c) if c == "GHC.Prim.TYPE" || c == "GHC.Types.TYPE")
+                                            && matches!(r.as_ref(), Kind::App(rf, _) if matches!(rf.as_ref(), Kind::Con(rc) if rc.ends_with("TupleRep")))
+                                );
+                        if !is_erased_unboxed_tuple
+                            && !self.is_family_kind(&fk)
+                            && !self.is_family_kind(&res_k)
+                            && self.kinds.unify(&fk, &res_k).is_err()
+                        {
+                            return self.kind_err(
+                                c.loc,
+                                format!(
+                                    "Expected a type of kind ‘{}’, but ‘{}’ has kind ‘{}’",
+                                    show(&self.kinds.zonk(&res_k)),
+                                    type_head_name(f_ty),
+                                    show(&self.kinds.zonk(&fk)),
+                                ),
+                            );
+                        }
+                    }
+                }
             }
         }
         Ok(())

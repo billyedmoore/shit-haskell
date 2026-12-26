@@ -3557,18 +3557,24 @@ impl Checker {
             let stripped = t.strip_kind_sig();
             let (head, _args) = stripped.split_apps();
             let is_unlifted_sum = matches!(head, Ty::Con(c) if c.starts_with("Builtin.(#|"));
+            let rep = self.type_rep_of(&t);
             let is_unlifted_rep = matches!(
-                self.type_rep_of(&t),
-                TypeRep::Concrete(ref rep) if rep != "BoxedRep Lifted"
+                rep,
+                TypeRep::Concrete(ref r) if r != "BoxedRep Lifted"
             );
-            if is_unlifted_sum || is_unlifted_rep {
+            let is_incompatible_kind = matches!(rep, TypeRep::Incompatible);
+            if is_unlifted_sum || is_unlifted_rep || is_incompatible_kind {
                 let shown = self.show(&t);
-                self.record_error(super::TcError {
-                    loc,
-                    msg: format!(
+                let msg = if is_incompatible_kind && !is_unlifted_sum {
+                    format!(
+                        "Expected a type of kind ‘Type’, but ‘{shown}’ does not have kind ‘Type’"
+                    )
+                } else {
+                    format!(
                         "Couldn't match a lifted type with an unlifted type:\n  Expected a lifted type (kind ‘Type’), got unlifted ‘{shown}’"
-                    ),
-                });
+                    )
+                };
+                self.record_error(super::TcError { loc, msg });
             }
         }
     }

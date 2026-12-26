@@ -531,7 +531,11 @@ impl Checker {
                         }
                         let core = tc.fun_clauses(clauses, &ty, &it.occ);
                         tc.scoped.truncate(scope_mark);
-                        cores.push((key, core?));
+                        let core = core?;
+                        if outer_level > 0 && clauses.iter().all(|c| c.pats.is_empty()) {
+                            tc.check_fixed_runtime_rep_binder(&ty, it.loc)?;
+                        }
+                        cores.push((key, core));
                     }
                     Kind::Pat { pat, rhs } => {
                         let t = tc.meta();

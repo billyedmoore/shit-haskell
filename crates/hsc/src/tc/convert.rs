@@ -39,7 +39,9 @@ impl Checker {
             self.scoped.push((name, wildcard));
         }
         let loc = std::mem::replace(&mut self.loc, arg.loc());
+        let saved_impredicative = std::mem::replace(&mut self.impredicative_types, true);
         let ty = self.convert_type(arg, &mut Vec::new());
+        self.impredicative_types = saved_impredicative;
         self.scoped.truncate(mark);
         self.loc = loc;
         let ty = ty?;
