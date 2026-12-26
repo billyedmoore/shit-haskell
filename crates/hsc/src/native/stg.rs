@@ -10468,7 +10468,7 @@ impl LoweringCtx<'_> {
         }
 
         fn arg_kind<'a>(
-            lower: &Lower<'_>,
+            lower: &LoweringCtx<'_>,
             a: &'a Core,
             allow_eval: bool,
             local_info: &HashMap<&'a str, (u8, bool)>,
@@ -10530,7 +10530,7 @@ impl LoweringCtx<'_> {
 
         #[allow(clippy::too_many_arguments)]
         fn walk<'a>(
-            lower: &Lower<'_>,
+            lower: &LoweringCtx<'_>,
             e: &'a Core,
             jname: &str,
             arity: usize,
