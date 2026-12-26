@@ -407,6 +407,60 @@ class CompileCompareEndToEndTests(unittest.TestCase):
         self.assertTrue(all(c["hsc_libdir"] == str(before_libs.resolve()) for c in before_calls))
         self.assertTrue(all(c["hsc_libdir"] == str(after_libs) for c in after_calls))
 
+    def test_confirm_runs_clears_transient_compile_spike_and_catches_real_regression(self):
+        # Transient spike: After compiler sleeps 0.08s ONLY on its first non-profile build.
+        marker = self.root / "compile_spike_once"
+        flaky_mock = self.root / "flaky_compile_mockc"
+        spike_code = (
+            f"import time\n"
+            f"if os.environ.get('HSC_TIME') != '1' and not os.path.exists({str(marker)!r}):\n"
+            f"    open({str(marker)!r}, 'w').close()\n"
+            f"    time.sleep(0.08)\n"
+        )
+        flaky_mock.write_text(MOCK_COMPILER + "\n" + spike_code)
+        flaky_mock.chmod(0o755)
+        env = dict(os.environ, MOCK_LOG=str(self.log))
+        cmd = [
+            sys.executable, str(COMPARE_TOOL),
+            "--before", str(self.mock), "--after", str(flaky_mock), "--ghc", str(self.mock),
+            "--suite", "progs", "--levels", "1", "--cache-modes", "cold",
+            "--runs", "1", "--confirm-runs", "3",
+            "--max-suite-regression", "1.50", "--max-item-regression", "1.35",
+            "--min-item-delta-ms", "15",
+            "--bench", str(self.progs), "--work", str(self.work),
+        ]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        ev_ok = json.loads((self.work / "compile_times.json").read_text())
+        self.assertIn("initial_samples_s", ev_ok["progs"]["cold"]["O1"]["fib"])
+        self.assertEqual(ev_ok["regression_check"]["failures"], [])
+
+        # Persistent regression: After compiler ALWAYS sleeps 0.08s -> confirmation still fails.
+        slow_mock = self.root / "slow_compile_mockc"
+        slow_mock.write_text(
+            MOCK_COMPILER + "\nimport time\nif os.environ.get('HSC_TIME') != '1': time.sleep(0.08)\n"
+        )
+        slow_mock.chmod(0o755)
+        cmd_bad = [
+            sys.executable, str(COMPARE_TOOL),
+            "--before", str(self.mock), "--after", str(slow_mock), "--ghc", str(self.mock),
+            "--suite", "progs", "--levels", "1", "--cache-modes", "cold",
+            "--runs", "1", "--confirm-runs", "3",
+            "--max-suite-regression", "1.10", "--max-item-regression", "1.35",
+            "--min-item-delta-ms", "15",
+            "--bench", str(self.progs), "--work", str(self.work),
+        ]
+        proc_bad = subprocess.run(cmd_bad, env=env, capture_output=True, text=True)
+        self.assertNotEqual(proc_bad.returncode, 0)
+        self.assertIn("compile-time regression check failed", proc_bad.stderr)
+
+        # Invalid negative --confirm-runs rejected
+        proc_inv = subprocess.run(
+            [sys.executable, str(COMPARE_TOOL), "--after", str(self.mock), "--confirm-runs", "-1"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(proc_inv.returncode, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

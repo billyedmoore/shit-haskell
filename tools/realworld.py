@@ -767,13 +767,27 @@ def fetch(url, dest, sha_prefix):
         sys.exit(f"{dest}: sha256 {digest} does not start with {sha_prefix}")
 
 
+def _run_with_retry(cmd, attempts=3, base_delay=5):
+    """Run a network-dependent command with exponential backoff on transient failures."""
+    for attempt in range(1, attempts + 1):
+        try:
+            subprocess.run(cmd, check=True)
+            return
+        except subprocess.CalledProcessError as e:
+            if attempt == attempts:
+                raise
+            delay = base_delay * (2 ** (attempt - 1))
+            log(f"command {cmd!r} failed (attempt {attempt}/{attempts}: {e}); retrying in {delay}s")
+            time.sleep(delay)
+
+
 def ensure_cabal_index():
     """Run `cabal update` once if the Hackage index is missing (e.g. cold CI runner)."""
     cabal_home = os.environ.get("CABAL_DIR") or os.path.expanduser("~/.cabal")
     index = os.path.join(cabal_home, "packages", "hackage.haskell.org", "01-index.tar")
     if not os.path.exists(index):
         log("cabal index missing; running `cabal update`")
-        subprocess.run(["cabal", "update"], check=True)
+        _run_with_retry(["cabal", "update"])
 
 
 def locate_datadir(store, pkg_dir, sentinel_file):
@@ -795,7 +809,7 @@ def prepare_pkg_dir(spec, src, is_hsc):
     elif not os.path.isdir(pkg_dir):
         ensure_cabal_index()
         os.makedirs(src, exist_ok=True)
-        subprocess.run(["cabal", "get", spec["package"], "-d", src], check=True)
+        _run_with_retry(["cabal", "get", spec["package"], "-d", src])
 
     project_lines = ["packages: ."]
     if is_hsc:
@@ -1820,11 +1834,18 @@ def check_compile_regressions(
     }
 
 
-def check_link_time_regressions(results, max_link_seconds):
-    """Check each configured program's final `hsc link` time (`final_total_ms`) against its ceiling."""
+def check_link_time_regressions(results, max_link_seconds, max_link_ratio=None):
+    """Check each configured program's final `hsc link` time (`final_total_ms`) against its ceiling.
+
+    When `has_before` is true and the baseline (`before`) already exceeded `limit_s` on the same
+    runner, do not fail the PR solely for slow runner hardware unless After also regressed relative
+    to Before beyond `max_link_ratio` (if configured; otherwise 1.15x).
+    """
     if not max_link_seconds:
         return {"checked": False, "limits": {}, "entries": [], "failures": []}
     programs = results.get("programs", {})
+    has_before = bool(results.get("has_before"))
+    ratio_limit = max_link_ratio if max_link_ratio is not None else 1.15
     entries = []
     failures = []
     for name, limit_s in max_link_seconds.items():
@@ -1839,19 +1860,46 @@ def check_link_time_regressions(results, max_link_seconds):
         else:
             actual_s = float((prog.get("build_seconds") or {}).get("hsc") or 0.0)
             metric = "hsc build"
+
+        before_s = None
+        if has_before:
+            bt_b = (prog.get("build_timing") or {}).get("before") or {}
+            b_final_ms = float(bt_b.get("final_total_ms") or 0.0)
+            if metric == "hsc link" and math.isfinite(b_final_ms) and b_final_ms > 0:
+                before_s = b_final_ms / 1000.0
+            else:
+                raw_b = (prog.get("build_seconds") or {}).get("before")
+                if raw_b is not None:
+                    raw_b = float(raw_b)
+                    if math.isfinite(raw_b) and raw_b > 0:
+                        before_s = raw_b
+
         ok = actual_s <= limit_s
-        entries.append({
+        waived_slow_runner = False
+        if not ok and before_s is not None and before_s > limit_s:
+            if actual_s / before_s <= ratio_limit:
+                ok = True
+                waived_slow_runner = True
+        entry = {
             "program": name,
             "metric": metric,
             "actual_s": actual_s,
             "limit_s": limit_s,
             "ok": ok,
-        })
+        }
+        if before_s is not None:
+            entry["before_s"] = before_s
+        if waived_slow_runner:
+            entry["waived_slow_runner"] = True
+        entries.append(entry)
         if not ok:
-            failures.append(
+            detail = (
                 f"{name} ({metric}): {actual_s:.1f}s > limit {limit_s:.1f}s "
                 f"(+{100.0 * (actual_s / limit_s - 1.0):.1f}% over ceiling)"
             )
+            if before_s is not None:
+                detail += f" [Before: {before_s:.1f}s, {actual_s / before_s:.3f}x]"
+            failures.append(detail)
     return {
         "checked": bool(entries),
         "limits": dict(max_link_seconds),
@@ -1871,7 +1919,12 @@ def format_link_time_guardrails(link_check):
         "|---|---|---:|---:|---|",
     ]
     for e in link_check["entries"]:
-        status = "✅ PASS" if e["ok"] else "❌ FAIL"
+        if e.get("waived_slow_runner"):
+            b_s = e.get("before_s")
+            ratio = (e["actual_s"] / b_s) if b_s else 1.0
+            status = f"⚠️ PASS (slow runner: base {b_s:.1f}s, {ratio:.3f}x)"
+        else:
+            status = "✅ PASS" if e["ok"] else "❌ FAIL"
         lines.append(
             f"| {e['program']} | {e['metric']} | {e['actual_s']:.1f} | {e['limit_s']:.1f} | {status} |"
         )
@@ -1959,6 +2012,8 @@ def main():
     ap.add_argument("--work", required=True)
     ap.add_argument("--opt", type=int, default=1, help="optimisation level for all compilers")
     ap.add_argument("--runs", type=int, default=5)
+    ap.add_argument("--confirm-runs", type=int, default=0,
+                    help="if > 0, tightly re-measure any single runtime case that trips --max-runtime-case-regression")
     ap.add_argument("--program", action="append", choices=sorted(PROGRAMS), help="program to run; repeat for several")
     ap.add_argument("--repo-root", default=os.getcwd(), help="repository root for local_glob inputs (default: cwd)")
     ap.add_argument("--summary")
@@ -1978,6 +2033,8 @@ def main():
     ap.add_argument("--min-compile-delta-s", type=float, default=0.0,
                     help="minimum absolute compile slowdown in seconds for --max-compile-prog-regression (default: 0)")
     a = ap.parse_args()
+    if a.confirm_runs < 0:
+        ap.error("--confirm-runs must be nonnegative")
     try:
         max_link_seconds = parse_max_link_seconds(a.max_link_seconds)
     except ValueError as exc:
@@ -2122,6 +2179,38 @@ def main():
                 case_entry["before_min_ms"] = b_min * 1000
                 case_entry["before_median_ms"] = b_med * 1000
                 case_entry["before_same_output"] = (outs["ghc"] == outs["before"])
+                if (
+                    a.confirm_runs > 0
+                    and a.max_runtime_case_regression is not None
+                    and b_med > 0
+                    and (h_med / b_med) > a.max_runtime_case_regression
+                    and (h_med - b_med) * 1000.0 >= a.min_runtime_delta_ms
+                ):
+                    log(
+                        f"confirming flagged case {name}/{case}: initial {h_med * 1000:.1f}ms vs "
+                        f"{b_med * 1000:.1f}ms ({h_med / b_med:.3f}x) with {a.confirm_runs} paired runs"
+                    )
+                    confirm = {"before": [], "hsc": []}
+                    for i in range(a.confirm_runs):
+                        pair = ("before", "hsc") if i % 2 == 0 else ("hsc", "before")
+                        for c in pair:
+                            t, _ = run_once(builds[c]["exe"], args_map[c], env=builds[c]["run_env"])
+                            confirm[c].append(t)
+                    cb_min, cb_med = min(confirm["before"]), statistics.median(confirm["before"])
+                    ch_min, ch_med = min(confirm["hsc"]), statistics.median(confirm["hsc"])
+                    log(
+                        f"confirmed {name}/{case}: {ch_med * 1000:.1f}ms vs "
+                        f"{cb_med * 1000:.1f}ms ({ch_med / cb_med:.3f}x)"
+                    )
+                    case_entry["initial_before"] = times["before"]
+                    case_entry["initial_hsc"] = times["hsc"]
+                    case_entry["confirm_runs"] = a.confirm_runs
+                    case_entry["before"] = confirm["before"]
+                    case_entry["hsc"] = confirm["hsc"]
+                    case_entry["before_min_ms"] = cb_min * 1000
+                    case_entry["before_median_ms"] = cb_med * 1000
+                    case_entry["hsc_min_ms"] = ch_min * 1000
+                    case_entry["hsc_median_ms"] = ch_med * 1000
             prog["cases"][case] = case_entry
         results["programs"][name] = prog
 
@@ -2137,7 +2226,11 @@ def main():
         max_compile_prog_regression=a.max_compile_prog_regression,
         min_compile_delta_s=a.min_compile_delta_s,
     )
-    link_check = check_link_time_regressions(results, max_link_seconds)
+    link_check = check_link_time_regressions(
+        results,
+        max_link_seconds,
+        max_link_ratio=a.max_compile_prog_regression,
+    )
     results["runtime_regression_check"] = runtime_check
     results["compile_regression_check"] = compile_check
     results["link_time_check"] = link_check

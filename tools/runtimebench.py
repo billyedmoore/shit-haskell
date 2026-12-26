@@ -404,6 +404,8 @@ def main():
     parser.add_argument("--levels", default="0,1,2", help="comma-separated optimisation levels")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--warmups", type=int, default=1)
+    parser.add_argument("--confirm-runs", type=int, default=0,
+                        help="if > 0, tightly re-measure any single program/level cell that trips --max-runtime-prog-regression")
     parser.add_argument("--cpu", help="CPU to pin to, or 'auto' for the lowest available")
     parser.add_argument("--program", action="append", help="program stem; repeat to select several")
     parser.add_argument("--bench", type=Path, default=Path("bench/progs"))
@@ -430,8 +432,8 @@ def main():
     args = parser.parse_args()
     overrides = {side: build_overrides(parser, side, getattr(args, f"{side}_env"), getattr(args, f"{side}_unset"))
                  for side in ("before", "after")}
-    if args.runs < 1 or args.warmups < 0 or args.timeout <= 0:
-        parser.error("runs/timeout must be positive and warmups nonnegative")
+    if args.runs < 1 or args.warmups < 0 or args.confirm_runs < 0 or args.timeout <= 0:
+        parser.error("runs/timeout must be positive and warmups/confirm-runs nonnegative")
     for flag, val in (
         ("--max-runtime-regression", args.max_runtime_regression),
         ("--max-runtime-prog-regression", args.max_runtime_prog_regression),
@@ -532,11 +534,56 @@ def main():
                 elapsed = sample(name, f"run-{i + 1}")
                 results[name].append(elapsed)
                 print(f"{source.stem} {name}: {elapsed:.6f}s", flush=True)
-        evidence["programs"][source.stem] = dict(
+        medians = {name: statistics.median(values) for name, values in results.items()}
+        best = {name: min(values) for name, values in results.items()}
+        confirm_meta = {}
+        if before and args.confirm_runs > 0 and args.max_runtime_prog_regression is not None:
+            for level in levels:
+                b_name, a_name = f"Before -O{level}", f"After -O{level}"
+                b_med, a_med = medians[b_name], medians[a_name]
+                if (
+                    b_med > 0
+                    and (a_med / b_med) > args.max_runtime_prog_regression
+                    and (a_med - b_med) * 1000.0 >= args.min_runtime_delta_ms
+                ):
+                    print(
+                        f"confirming flagged {source.stem} -O{level}: initial "
+                        f"{a_med * 1000:.1f}ms vs {b_med * 1000:.1f}ms ({a_med / b_med:.3f}x) "
+                        f"with {args.confirm_runs} paired runs",
+                        flush=True,
+                    )
+                    for name in (b_name, a_name):
+                        sample(name, f"confirm-warmup-O{level}")
+                    confirm = {b_name: [], a_name: []}
+                    for j in range(args.confirm_runs):
+                        pair = (b_name, a_name) if j % 2 == 0 else (a_name, b_name)
+                        for name in pair:
+                            elapsed = sample(name, f"confirm-{j + 1}")
+                            confirm[name].append(elapsed)
+                    cb_med = statistics.median(confirm[b_name])
+                    ca_med = statistics.median(confirm[a_name])
+                    print(
+                        f"confirmed {source.stem} -O{level}: {ca_med * 1000:.1f}ms vs "
+                        f"{cb_med * 1000:.1f}ms ({ca_med / cb_med:.3f}x)",
+                        flush=True,
+                    )
+                    confirm_meta[f"O{level}"] = {
+                        "initial": {b_name: results[b_name], a_name: results[a_name]},
+                        "confirm": confirm,
+                    }
+                    results[b_name] = confirm[b_name]
+                    results[a_name] = confirm[a_name]
+                    medians[b_name] = cb_med
+                    medians[a_name] = ca_med
+                    best[b_name] = min(confirm[b_name])
+                    best[a_name] = min(confirm[a_name])
+        prog_entry = dict(
             source=str(source), source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
             builds=builds, build_times=build_times, commands=commands, results=results,
-            medians={name: statistics.median(values) for name, values in results.items()},
-            best={name: min(values) for name, values in results.items()})
+            medians=medians, best=best)
+        if confirm_meta:
+            prog_entry["confirmations"] = confirm_meta
+        evidence["programs"][source.stem] = prog_entry
         # Retain completed programs if a later workload fails or exceeds its timeout.
         (work / "times.json").write_text(json.dumps(evidence, indent=2) + "\n")
     rt_check = check_runtime_regressions(
