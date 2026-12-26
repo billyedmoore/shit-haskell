@@ -176,6 +176,23 @@ impl Ty {
         cur
     }
 
+    /// Outermost head of a type application chain (transparent to `(t :: k)` wrappers),
+    /// without allocating a `Vec` of arguments.
+    pub fn spine_head(&self) -> &Ty {
+        let mut t = self;
+        loop {
+            if let Some((inner, _)) = t.as_kind_sig() {
+                t = inner;
+                continue;
+            }
+            if let Ty::App(f, _) = t {
+                t = f;
+            } else {
+                return t;
+            }
+        }
+    }
+
     /// Head and arguments of a type application chain (transparent to `(t :: k)` wrappers).
     pub fn split_apps(&self) -> (&Ty, Vec<&Ty>) {
         let mut args = Vec::new();

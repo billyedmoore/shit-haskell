@@ -969,7 +969,10 @@ impl Checker {
         // A data instance's representation (`R:HappyFamily21_1 a`, what `HappyFamily (Maybe a)`
         // reduces to) also matches type family equations written against its family application
         // (`type RepK (HappyFamily (Maybe a)) = ...`), matching `find_instance_checked`.
-        if !info.data {
+        if !info.data
+            && self.env.families.values().any(|f| f.data)
+            && args.iter().any(has_data_fam_rep)
+        {
             let fam_args: Vec<Ty> = args.iter().map(|a| self.family_form(a)).collect();
             if fam_args != args {
                 if let Some(res) = self.reduce_head_once(&Ty::apps(Ty::Con(name.clone()), fam_args), use_givens) {
@@ -1028,7 +1031,7 @@ impl Checker {
 
     /// Whether the head of a type's application spine is a type family (or the type is one).
     fn family_headed(&self, t: &Ty) -> bool {
-        matches!(t.split_apps().0, Ty::Con(c) if self.env.families.contains_key(c))
+        matches!(t.spine_head(), Ty::Con(c) if self.env.families.contains_key(c))
     }
 
     /// `normalize_zonked_with` on a shared part: the same part when nothing in it reduces, so that a
@@ -1121,7 +1124,69 @@ impl Checker {
         }
         // Compared with the applications rigid variables equal contracted (see `skol_apps`).
         let contracted = !self.skol_apps.is_empty();
-        let t = &if contracted { self.contract_skol_apps(t) } else { t.clone() };
+        let t_buf;
+        let t = if contracted {
+            t_buf = self.contract_skol_apps(t);
+            &t_buf
+        } else {
+            t
+        };
+        // Fast zero-allocation pass: return immediately on a direct non-family rewrite (or
+        // direct shrinking family rewrite, which `normalize` will continue reducing). Only run
+        // transitive BFS if `t` matches a non-shrinking family-to-family given equality (e.g.
+        // `V a ~ V b` and `V a ~ V2` with `V b < V a`).
+        let mut direct_neighbors: Vec<Ty> = Vec::new();
+        let mut best_fam: Option<Ty> = None;
+        for g in self.givens.iter().rev() {
+            if !super::solve::is_eq_class(&g.pred.class) || g.pred.args.len() != 2 {
+                continue;
+            }
+            let (mut a, mut b) = (self.metas.zonk(&g.pred.args[0]), self.metas.zonk(&g.pred.args[1]));
+            if contracted {
+                a = self.contract_skol_apps(&a);
+                b = self.contract_skol_apps(&b);
+            }
+            if eq_ignoring_kind_sigs(&a, &b) {
+                continue;
+            }
+            let other = if eq_ignoring_kind_sigs(&a, t) {
+                &b
+            } else if eq_ignoring_kind_sigs(&b, t) {
+                &a
+            } else {
+                continue;
+            };
+            let mut rhs = if self.has_family(other) {
+                self.normalize_zonked_with(other, 0, false)
+            } else {
+                other.clone()
+            };
+            if contracted {
+                rhs = self.contract_skol_apps(&rhs);
+            }
+            if eq_ignoring_kind_sigs(&rhs, t) || contains_ty(&rhs, t) {
+                continue;
+            }
+            if self.family_app(&rhs).is_none() {
+                return Some(rhs);
+            }
+            if (ty_size(&rhs), &rhs) < (ty_size(t), t) {
+                let better = match &best_fam {
+                    None => true,
+                    Some(prev) => (ty_size(&rhs), &rhs) < (ty_size(prev), prev),
+                };
+                if better {
+                    best_fam = Some(rhs);
+                }
+            } else if direct_neighbors.len() < 16
+                && !direct_neighbors.iter().any(|v| eq_ignoring_kind_sigs(v, other))
+            {
+                direct_neighbors.push(other.clone());
+            }
+        }
+        if best_fam.is_some() || direct_neighbors.is_empty() {
+            return best_fam;
+        }
         let mut edges: Vec<(Ty, Ty)> = Vec::new();
         for g in self.givens.iter().rev() {
             if !super::solve::is_eq_class(&g.pred.class) || g.pred.args.len() != 2 {
@@ -1136,16 +1201,16 @@ impl Checker {
                 edges.push((a, b));
             }
         }
-        if edges.is_empty() {
+        if edges.len() < 2 {
             return None;
         }
-        // Traverse the given-equality equivalence class of `t` (e.g. `V a ~ V b` and `V a ~ V2`
-        // must rewrite `V b` to `V2` even when `V b < V a`). Always prefer a non-family target
-        // (normalized under equations without givens so it cannot oscillate with `reduce_head`),
-        // and otherwise rewrite strictly towards the canonical minimum `(ty_size, Ord)` member.
-        let mut visited: Vec<Ty> = vec![t.clone()];
-        let mut queue = std::collections::VecDeque::from([t.clone()]);
-        let mut best_fam: Option<Ty> = None;
+        let mut visited: Vec<Ty> = Vec::with_capacity(direct_neighbors.len() + 1);
+        visited.push(t.clone());
+        let mut queue = std::collections::VecDeque::new();
+        for n in direct_neighbors {
+            visited.push(n.clone());
+            queue.push_back(n);
+        }
         while let Some(cur) = queue.pop_front() {
             for (a, b) in &edges {
                 let other = if eq_ignoring_kind_sigs(a, &cur) {
@@ -2444,10 +2509,19 @@ fn is_builtin_char_kind_con(name: &str) -> bool {
 
 /// Structural equality of normalized types ignoring kind-signature wrappers (`(t :: k)`).
 pub(super) fn eq_ignoring_kind_sigs(a: &Ty, b: &Ty) -> bool {
+    if std::ptr::eq(a, b) {
+        return true;
+    }
     let a = a.strip_kind_sig();
     let b = b.strip_kind_sig();
+    if std::ptr::eq(a, b) {
+        return true;
+    }
     match (a, b) {
-        (Ty::App(f1, x1), Ty::App(f2, x2)) => eq_ignoring_kind_sigs(f1, f2) && eq_ignoring_kind_sigs(x1, x2),
+        (Ty::App(f1, x1), Ty::App(f2, x2)) => {
+            (std::rc::Rc::ptr_eq(f1, f2) || eq_ignoring_kind_sigs(f1, f2))
+                && (std::rc::Rc::ptr_eq(x1, x2) || eq_ignoring_kind_sigs(x1, x2))
+        }
         (Ty::Qual(p1, b1), Ty::Qual(p2, b2)) => {
             p1.len() == p2.len()
                 && p1.iter().zip(p2).all(|(x, y)| {
@@ -2479,6 +2553,15 @@ fn contains_ty(outer: &Ty, t: &Ty) -> bool {
             Ty::App(f, x) => contains_ty(f, t) || contains_ty(x, t),
             _ => false,
         }
+}
+
+/// Whether `t` mentions any data-family representation constructor (`R:...`).
+fn has_data_fam_rep(t: &Ty) -> bool {
+    match t {
+        Ty::Con(c) => c.contains("R:"),
+        Ty::App(f, x) => has_data_fam_rep(f) || has_data_fam_rep(x),
+        _ => false,
+    }
 }
 
 fn ty_size(t: &Ty) -> usize {

@@ -259,7 +259,7 @@ impl InstInfo {
 /// Instances in registration order, indexed by class. Keeping the index here ensures that
 /// Returns the spine head constructor name of a type (unwinding `Ty::App`), if concrete.
 fn inst_head_con(ty: &Ty) -> Option<&str> {
-    match ty.split_apps().0 {
+    match ty.spine_head() {
         Ty::Con(c) => Some(c.as_str()),
         _ => None,
     }
