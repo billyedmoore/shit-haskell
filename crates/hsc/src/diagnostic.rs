@@ -27,17 +27,18 @@ pub(crate) enum Warning {
     UnusedTopBinds,
     UnusedLocalBinds,
     UnusedMatches,
+    InaccessibleCode,
 }
 
 impl Warning {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 23] = [
         Self::Tabs, Self::MissingSignatures, Self::MissingFields, Self::UnrecognisedPragmas,
         Self::MissingDerivingStrategies, Self::MissingMethods, Self::MissingExportLists,
         Self::MissingImportLists, Self::DuplicateExports, Self::DeprecatedFlags,
         Self::UntickedPromotedConstructors, Self::DataKindsTypeConstructors, Self::IncompleteMinimal,
         Self::IncompletePatterns, Self::IncompleteUniPatterns, Self::OverlappingPatterns,
         Self::IncompleteRecordUpdates, Self::SafeHaskell, Self::UnusedImports, Self::UnusedTopBinds,
-        Self::UnusedLocalBinds, Self::UnusedMatches,
+        Self::UnusedLocalBinds, Self::UnusedMatches, Self::InaccessibleCode,
     ];
 
     fn name(self) -> Option<&'static str> {
@@ -63,6 +64,7 @@ impl Warning {
             Self::UnusedTopBinds => "unused-top-binds",
             Self::UnusedLocalBinds => "unused-local-binds",
             Self::UnusedMatches => "unused-matches",
+            Self::InaccessibleCode => "inaccessible-code",
         })
     }
 
@@ -79,6 +81,7 @@ impl Warning {
                 | Self::IncompleteMinimal
                 | Self::OverlappingPatterns
                 | Self::SafeHaskell
+                | Self::InaccessibleCode
         )
     }
 

@@ -3532,6 +3532,30 @@ impl Checker {
         }
     }
 
+    /// Whether `con` is a GADT constructor (either its result type constrains/repeats type
+    /// parameters or its context carries an equality predicate).
+    fn is_gadt_con(con: &super::env::DataCon) -> bool {
+        if con.scheme.preds.iter().any(|p| super::solve::is_eq_class(&p.class)) {
+            return true;
+        }
+        let mut res = &con.scheme.ty;
+        for _ in 0..con.arity {
+            match res.as_fun() {
+                Some((_, r)) => res = r,
+                None => return false,
+            }
+        }
+        let (_, args) = res.strip_kind_sig().split_apps();
+        let mut seen = std::collections::HashSet::new();
+        for a in args {
+            match a.strip_kind_sig() {
+                Ty::Gen(i) if seen.insert(*i) => {}
+                _ => return true,
+            }
+        }
+        false
+    }
+
     /// The field types and field multiplicities of a constructor pattern, after unifying its result
     /// type with the scrutinee type. Variables the scrutinee does not determine are existential:
     /// they become rigid. Context dictionaries are bound by pattern variables and become givens.
@@ -3594,13 +3618,58 @@ impl Checker {
         let (cur_n, ty_n) = if families { (self.normalize(&cur), self.normalize(ty)) } else { (cur.clone(), ty.clone()) };
         let refinements = self.metas.skol_binds.len();
         let mut fam_eqs = Vec::new();
-        if let Err(err) = self.metas.unify_refine_collecting(&cur_n, &ty_n, &mut fam_eqs) {
+        let is_gadt = Self::is_gadt_con(&con);
+        let mut inaccessible = false;
+        let same_head = if is_gadt {
+            let cur_p = self.metas.prune(&cur_n);
+            let ty_p = self.metas.prune(&ty_n);
+            let (h1, a1) = cur_p.strip_kind_sig().split_apps();
+            let (h2, a2) = ty_p.strip_kind_sig().split_apps();
+            match (h1.strip_kind_sig(), h2.strip_kind_sig()) {
+                (Ty::Con(c1), Ty::Con(c2)) => c1 == c2 && a1.len() == a2.len(),
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if same_head {
+            let cp = self.metas.checkpoint();
+            let saved_skol_binds = self.metas.skol_binds.clone();
+            if let Err(err) = self.metas.unify_refine_collecting(&cur_n, &ty_n, &mut fam_eqs) {
+                let detail = self.format_unify_error(&cur, ty, err).msg;
+                self.metas.rollback(cp);
+                self.metas.skol_binds = saved_skol_binds;
+                fam_eqs.clear();
+                inaccessible = true;
+                self.warnings.push((
+                    self.loc,
+                    format!(
+                        "Inaccessible code in a pattern with constructor ‘{}’\n{detail}",
+                        super::types::unqualify(key)
+                    ),
+                    crate::diagnostic::Warning::InaccessibleCode,
+                ));
+            } else {
+                self.metas.commit(cp);
+            }
+        } else if let Err(err) = self.metas.unify_refine_collecting(&cur_n, &ty_n, &mut fam_eqs) {
             return Err(self.format_unify_error(&cur, ty, err));
         }
         let mut kind_refined = false;
-        self.refine_gadt_skol_kinds(&cur_n, &ty_n, &mut kind_refined)?;
+        if !inaccessible {
+            self.refine_gadt_skol_kinds(&cur_n, &ty_n, &mut kind_refined)?;
+        }
+        if inaccessible && !self.in_pat_bind {
+            self.add_given(super::Given {
+                pred: Pred {
+                    class: super::solve::UNSATISFIABLE_CLASS.into(),
+                    args: vec![Ty::con("#\"Inaccessible GADT branch\"")],
+                },
+                ev: Core::Fail("inaccessible GADT branch".into()),
+            });
+        }
         // A refinement can make a family given reduce to more equalities.
-        if self.metas.skol_binds.len() != refinements || kind_refined {
+        if !inaccessible && (self.metas.skol_binds.len() != refinements || kind_refined) {
             self.attach_skol_kind_sigs()?;
             self.refine_family_givens();
         }

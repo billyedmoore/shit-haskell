@@ -2660,14 +2660,22 @@ mod kind_soundness_tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    fn check_source(pragmas: &str, body: &str) -> Result<Vec<TopBind>, Vec<TcError>> {
+    fn check_source_with_warnings(
+        pragmas: &str,
+        body: &str,
+    ) -> Result<(Vec<TopBind>, Vec<(Loc, String, crate::diagnostic::Warning)>), Vec<TcError>> {
         let full = format!("{{-# LANGUAGE NoImplicitPrelude, {pragmas} #-}}\nmodule Test where\n{body}\n");
         let (parsed, exts) = crate::syntax::parse_module_source(&full, &[]).expect("parse failed");
         let ifaces = BTreeMap::new();
         let (renamed, _iface) = crate::rename::rename_module(parsed, &ifaces, &exts, false).expect("rename failed");
         let mut tc = Checker::new();
         tc.scoped_type_variables = exts.is_on("ScopedTypeVariables");
-        tc.check_module(&renamed).map_err(|es| es.0)
+        let binds = tc.check_module(&renamed).map_err(|es| es.0)?;
+        Ok((binds, tc.warnings))
+    }
+
+    fn check_source(pragmas: &str, body: &str) -> Result<Vec<TopBind>, Vec<TcError>> {
+        check_source_with_warnings(pragmas, body).map(|(b, _)| b)
     }
 
     #[test]
@@ -2754,14 +2762,21 @@ impossible :: forall (m :: Method 'R). SMethod m -> U
 impossible SML = U
 impossible SMR = U
 "#;
-        let errs1 = check_source(
+        let res1 = check_source_with_warnings(
             "DataKinds, GADTs, KindSignatures, PolyKinds, ScopedTypeVariables, StandaloneKindSignatures, StarIsType",
             sig_mismatch,
-        )
-        .expect_err("expected SML matched against Method 'R to be rejected");
+        );
+        let msgs1: Vec<String> = match res1 {
+            Err(errs) => errs.into_iter().map(|e| e.msg).collect(),
+            Ok((_, warns)) => warns
+                .into_iter()
+                .filter(|(_, _, w)| *w == crate::diagnostic::Warning::InaccessibleCode)
+                .map(|(_, m, _)| m)
+                .collect(),
+        };
         assert!(
-            errs1.iter().any(|e| e.msg.contains("Couldn't match type") && e.msg.contains("'L") && e.msg.contains("'R")),
-            "expected `'L` vs `'R` mismatch, got: {errs1:?}"
+            msgs1.iter().any(|m| m.contains("Couldn't match type") && m.contains("'L") && m.contains("'R")),
+            "expected `'L` vs `'R` inaccessible-code/type diagnostic, got: {msgs1:?}"
         );
 
         // Promoted GADT constructor kind mismatch (`attach_skol_kind_sigs`).
@@ -2780,14 +2795,21 @@ impossible2 :: forall (m :: Method2 'R). SMethod2 m -> U
 impossible2 SM2L = U
 impossible2 SM2R = U
 "#;
-        let errs2 = check_source(
+        let res2 = check_source_with_warnings(
             "DataKinds, GADTs, KindSignatures, PolyKinds, ScopedTypeVariables, StandaloneKindSignatures, StarIsType",
             promoted_mismatch,
-        )
-        .expect_err("expected SM2L matched against Method2 'R to be rejected");
+        );
+        let msgs2: Vec<String> = match res2 {
+            Err(errs) => errs.into_iter().map(|e| e.msg).collect(),
+            Ok((_, warns)) => warns
+                .into_iter()
+                .filter(|(_, _, w)| *w == crate::diagnostic::Warning::InaccessibleCode)
+                .map(|(_, m, _)| m)
+                .collect(),
+        };
         assert!(
-            errs2.iter().any(|e| e.msg.contains("Couldn't match type") && e.msg.contains("'L") && e.msg.contains("'R")),
-            "expected `'L` vs `'R` mismatch, got: {errs2:?}"
+            msgs2.iter().any(|m| m.contains("Couldn't match type") && m.contains("'L") && m.contains("'R")),
+            "expected `'L` vs `'R` inaccessible-code/type diagnostic, got: {msgs2:?}"
         );
     }
 
@@ -2853,14 +2875,21 @@ exploit b sm1 sm2 eq
   | IsOpen <- sm1, BFalse <- b = U
   | ReflDir <- eq, SMLO <- sm2 = U
 "#;
-        let errs = check_source(
+        let res = check_source_with_warnings(
             "DataKinds, GADTs, KindSignatures, PatternGuards, PolyKinds, ScopedTypeVariables, StandaloneKindSignatures, StarIsType, TypeFamilies",
             exploit,
-        )
-        .expect_err("expected pattern guard skol_kind_tys leak repro to be rejected");
+        );
+        let msgs: Vec<String> = match res {
+            Err(errs) => errs.into_iter().map(|e| e.msg).collect(),
+            Ok((_, warns)) => warns
+                .into_iter()
+                .filter(|(_, _, w)| *w == crate::diagnostic::Warning::InaccessibleCode)
+                .map(|(_, m, _)| m)
+                .collect(),
+        };
         assert!(
-            errs.iter().any(|e| e.msg.contains("Couldn't match type") && e.msg.contains("'L") && e.msg.contains("'R")),
-            "expected `'L` vs `'R` mismatch, got: {errs:?}"
+            msgs.iter().any(|m| m.contains("Couldn't match type") && m.contains("'L") && m.contains("'R")),
+            "expected `'L` vs `'R` inaccessible-code/type diagnostic, got: {msgs:?}"
         );
     }
 
