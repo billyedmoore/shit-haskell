@@ -2237,7 +2237,7 @@ impl Driver {
         let setup = crate::th::splice_setup(
             &exts.names(),
             &self.splice_fixities(before, &m.name, &imported),
-            &self.splice_roles(before, &m.name, &imported),
+            &self.splice_roles(before, &m.name, &imported, exts),
             &lookup_data,
             first,
         );
@@ -3556,46 +3556,155 @@ impl Driver {
         own: &[Decl],
         module: &str,
         imported: &[(String, crate::syntax::ast::DataDecl)],
+        exts: &Extensions,
     ) -> Vec<(String, String, Vec<crate::syntax::ast::Role>)> {
+        use crate::syntax::ast::{ConFields, DataDecl, Role, Type, TypeOpItem};
+        fn collect_tvs(ty: &Type, out: &mut HashSet<String>) {
+            match ty {
+                Type::Var(v, _) => {
+                    out.insert(v.clone());
+                }
+                Type::App(a, b) | Type::Fun(a, b) | Type::Sig(a, b) => {
+                    collect_tvs(a, out);
+                    collect_tvs(b, out);
+                }
+                Type::MultFun(a, m, b) => {
+                    collect_tvs(a, out);
+                    collect_tvs(m, out);
+                    collect_tvs(b, out);
+                }
+                Type::List(inner, _) => collect_tvs(inner, out),
+                Type::Tuple(ts, _) => {
+                    for t in ts {
+                        collect_tvs(t, out);
+                    }
+                }
+                Type::Forall { binders, body, .. } => {
+                    for b in binders {
+                        if let Some(k) = &b.kind {
+                            collect_tvs(k, out);
+                        }
+                    }
+                    collect_tvs(body, out);
+                }
+                Type::Qual(ctx, body) => {
+                    for c in ctx {
+                        collect_tvs(c, out);
+                    }
+                    collect_tvs(body, out);
+                }
+                Type::OpChain(items, _) => {
+                    for item in items {
+                        if let TypeOpItem::Operand(t) = item {
+                            collect_tvs(t, out);
+                        }
+                    }
+                }
+                Type::Con(..) | Type::Lit(..) | Type::Wild(_) | Type::Splice(..) => {}
+            }
+        }
+        fn local_invisible_kind_count(dd: &DataDecl, has_kind_sig: bool, poly_kinds: bool) -> usize {
+            if !poly_kinds || has_kind_sig {
+                return 0;
+            }
+            let visible: HashSet<&str> = dd.tyvars.iter().map(|tv| tv.name.as_str()).collect();
+            let mut explicit_kvars: HashSet<String> = HashSet::new();
+            for tv in &dd.tyvars {
+                if let Some(k) = &tv.kind {
+                    collect_tvs(k, &mut explicit_kvars);
+                }
+            }
+            explicit_kvars.retain(|k| !visible.contains(k.as_str()));
+            let mut used: HashSet<String> = HashSet::new();
+            for c in &dd.context {
+                collect_tvs(c, &mut used);
+            }
+            for con in &dd.cons {
+                for c in &con.context {
+                    collect_tvs(c, &mut used);
+                }
+                match &con.fields {
+                    ConFields::Positional(fs) => {
+                        for f in fs {
+                            collect_tvs(&f.ty, &mut used);
+                        }
+                    }
+                    ConFields::Record(rfs) => {
+                        for (_, f) in rfs {
+                            collect_tvs(&f.ty, &mut used);
+                        }
+                    }
+                }
+                if let Some(res) = &con.gadt_result {
+                    collect_tvs(res, &mut used);
+                }
+            }
+            let unannotated_phantom = dd
+                .tyvars
+                .iter()
+                .filter(|tv| tv.kind.is_none() && !used.contains(&tv.name))
+                .count();
+            explicit_kvars.len() + unannotated_phantom
+        }
         let mut out = Vec::new();
-        let mut local_annots: HashMap<String, Vec<crate::syntax::ast::Role>> = HashMap::new();
-        let mut local_datas: Vec<(String, usize)> = Vec::new();
-        fn walk(
-            ds: &[Decl],
-            annots: &mut HashMap<String, Vec<crate::syntax::ast::Role>>,
-            datas: &mut Vec<(String, usize)>,
+        let mut local_annots: HashMap<String, Vec<Role>> = HashMap::new();
+        let mut local_kind_sigs: HashSet<String> = HashSet::new();
+        let mut local_datas: Vec<&DataDecl> = Vec::new();
+        fn walk<'a>(
+            ds: &'a [Decl],
+            annots: &mut HashMap<String, Vec<Role>>,
+            kind_sigs: &mut HashSet<String>,
+            datas: &mut Vec<&'a DataDecl>,
         ) {
             for d in ds {
                 match d {
                     Decl::RoleAnnotation { name, roles, .. } => {
                         annots.insert(name.name.clone(), roles.clone());
                     }
-                    Decl::Data(dd) => {
-                        datas.push((dd.name.clone(), dd.tyvars.len()));
+                    Decl::KindSig { name, .. } => {
+                        kind_sigs.insert(name.clone());
                     }
-                    Decl::Many(inner) => walk(inner, annots, datas),
+                    Decl::Data(dd) => {
+                        datas.push(dd);
+                    }
+                    Decl::Many(inner) => walk(inner, annots, kind_sigs, datas),
                     _ => {}
                 }
             }
         }
-        walk(own, &mut local_annots, &mut local_datas);
-        for (name, arity) in local_datas {
+        walk(own, &mut local_annots, &mut local_kind_sigs, &mut local_datas);
+        let poly_kinds = exts.is_on("PolyKinds");
+        for dd in local_datas {
+            let name = dd.name.clone();
             let key = format!("{module}.{name}");
-            let mut roles = self.checker.resolved_tycon_roles(&key, arity);
+            let mut visible_roles = self.checker.resolved_tycon_roles(&key, dd.tyvars.len());
             if let Some(annot) = local_annots.get(&name) {
                 for (i, &r) in annot.iter().enumerate() {
-                    if r != crate::syntax::ast::Role::Infer {
-                        if let Some(slot) = roles.get_mut(i) {
+                    if r != Role::Infer {
+                        if let Some(slot) = visible_roles.get_mut(i) {
                             *slot = r;
                         }
                     }
                 }
             }
+            let n_kind = match self.checker.kinds.tycons.get(&key) {
+                Some(k) => crate::tc::kinds::count_gens(k),
+                None => local_invisible_kind_count(dd, local_kind_sigs.contains(&name), poly_kinds),
+            };
+            let mut roles = vec![Role::Nominal; n_kind];
+            roles.extend(visible_roles);
             out.push((module.to_string(), name, roles));
         }
         for (m, dd) in imported {
             let key = format!("{m}.{}", dd.name);
-            let roles = self.checker.resolved_tycon_roles(&key, dd.tyvars.len());
+            let n_kind = self
+                .checker
+                .kinds
+                .tycons
+                .get(&key)
+                .map_or(0, crate::tc::kinds::count_gens);
+            let mut roles = vec![Role::Nominal; n_kind];
+            roles.extend(self.checker.resolved_tycon_roles(&key, dd.tyvars.len()));
             out.push((m.clone(), dd.name.clone(), roles));
         }
         out
@@ -3685,7 +3794,7 @@ impl Driver {
         let setup = crate::th::splice_setup(
             &exts.names(),
             &self.splice_fixities(&earlier, &m.name, &imported),
-            &self.splice_roles(&earlier, &m.name, &imported),
+            &self.splice_roles(&earlier, &m.name, &imported, exts),
             &lookup_data,
             first,
         );
