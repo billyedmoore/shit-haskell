@@ -1670,15 +1670,36 @@ impl Driver {
                 Some((key, name, scheme.clone(), signature_loc))
             })
             .collect();
-        let boot_class_defaults: Vec<_> = if completing_boot {
+        let boot_data: Vec<_> = if completing_boot {
+            parsed.decls.iter().filter_map(|decl| {
+                let Decl::Data(dd) = decl else { return None };
+                let key = format!("{module}.{}", dd.name);
+                let boot_tc = self.checker.env.tycons.get(&key)?.clone();
+                let boot_is_newtype = self.checker.env.data_decls.get(&key).map(|(_, d)| d.newtype);
+                let boot_con_schemes: Vec<_> = boot_tc.cons.iter()
+                    .filter_map(|c| self.checker.env.datacons.get(c).map(|dc| (c.clone(), dc.scheme.clone())))
+                    .collect();
+                Some((key, dd.name.clone(), dd.loc, boot_tc, boot_is_newtype, boot_con_schemes))
+            }).collect()
+        } else {
+            Vec::new()
+        };
+        let boot_families: Vec<_> = if completing_boot {
+            parsed.decls.iter().filter_map(|decl| {
+                let Decl::TypeFamily { name, loc, .. } = decl else { return None };
+                let key = format!("{module}.{name}");
+                let boot_fam = self.checker.env.families.get(&key)?;
+                Some((key, name.clone(), *loc, boot_fam.arity))
+            }).collect()
+        } else {
+            Vec::new()
+        };
+        let boot_classes: Vec<_> = if completing_boot {
             parsed.decls.iter().filter_map(|decl| {
                 let Decl::Class(class) = decl else { return None };
                 let key = format!("{module}.{}", class.name);
-                let boot = self.checker.class(&key)?;
-                let methods = boot.methods.iter()
-                    .map(|(method, _)| (method.clone(), boot.defaults.contains_key(method)))
-                    .collect::<Vec<_>>();
-                Some((key, class.name.clone(), class.loc, methods))
+                let boot = self.checker.class(&key)?.clone();
+                Some((key, class.name.clone(), class.loc, boot))
             }).collect()
         } else {
             Vec::new()
@@ -1727,6 +1748,50 @@ impl Driver {
                     }
                 }
             }
+            for (key, name, loc, boot_tc, boot_is_newtype, boot_con_schemes) in boot_data {
+                let Some(full_tc) = self.checker.env.tycons.get(&key) else { continue };
+                if boot_tc.arity != full_tc.arity {
+                    return Err(crate::diagnostic::error(&shown, Some(&src), loc, &format!(
+                        "Type constructor ‘{name}’ has different arity from its hs-boot declaration\nImplementation: {name} takes {} type parameter(s)\nHs-boot file:   {name} takes {} type parameter(s)",
+                        full_tc.arity, boot_tc.arity,
+                    )));
+                }
+                if !boot_tc.is_boot_abstract {
+                    let full_is_newtype = self.checker.env.data_decls.get(&key).map(|(_, d)| d.newtype);
+                    if boot_is_newtype.is_some() && full_is_newtype.is_some() && boot_is_newtype != full_is_newtype {
+                        let kind = |nt| if nt { "newtype" } else { "data" };
+                        return Err(crate::diagnostic::error(&shown, Some(&src), loc, &format!(
+                            "Type constructor ‘{name}’ differs from its hs-boot declaration\nImplementation: {}\nHs-boot file:   {}",
+                            kind(full_is_newtype.unwrap()), kind(boot_is_newtype.unwrap()),
+                        )));
+                    }
+                    if boot_tc.cons != full_tc.cons {
+                        return Err(crate::diagnostic::error(&shown, Some(&src), loc, &format!(
+                            "Data constructors of ‘{name}’ differ from its hs-boot declaration"
+                        )));
+                    }
+                    for (cname, bscheme) in boot_con_schemes {
+                        let Some(fdc) = self.checker.env.datacons.get(&cname) else { continue };
+                        let bty = self.checker.normalize(&bscheme.ty);
+                        let fty = self.checker.normalize(&fdc.scheme.ty);
+                        if bscheme.nvars != fdc.scheme.nvars || bty != fty || bscheme.preds != fdc.scheme.preds {
+                            return Err(crate::diagnostic::error(&shown, Some(&src), loc, &format!(
+                                "Data constructor ‘{}’ of ‘{name}’ differs from its hs-boot declaration",
+                                crate::tc::types::unqualify(&cname),
+                            )));
+                        }
+                    }
+                }
+            }
+            for (key, name, loc, boot_arity) in boot_families {
+                let Some(full_fam) = self.checker.env.families.get(&key) else { continue };
+                if boot_arity != full_fam.arity {
+                    return Err(crate::diagnostic::error(&shown, Some(&src), loc, &format!(
+                        "Type family ‘{name}’ has different arity from its hs-boot declaration\nImplementation: {name} takes {} parameter(s)\nHs-boot file:   {name} takes {} parameter(s)",
+                        full_fam.arity, boot_arity,
+                    )));
+                }
+            }
             for (key, name, boot_scheme, signature_loc) in boot_values {
                 let Some(full_scheme) = self.checker.env.values.get(&key) else { continue };
                 if !comparable_boot_signature(full_scheme, signature_loc.is_some()) {
@@ -1747,14 +1812,55 @@ impl Driver {
                     )));
                 }
             }
-            for (key, class, loc, methods) in boot_class_defaults {
-                let Some(full) = self.checker.class(&key) else { continue };
-                for (method, boot_default) in methods {
-                    let full_default = full.defaults.contains_key(&method);
-                    if full_default == boot_default || !full.methods.iter().any(|(name, _)| name == &method) {
+            for (key, class, loc, boot_cls) in boot_classes {
+                let Some(full) = self.checker.class(&key).cloned() else { continue };
+                if boot_cls.nparams != full.nparams {
+                    return Err(crate::diagnostic::error(&shown, Some(&src), loc, &format!(
+                        "Class ‘{class}’ has different arity from its hs-boot declaration"
+                    )));
+                }
+                if !boot_cls.supers.is_empty() || !boot_cls.methods.is_empty() {
+                    let norm_preds = |preds: &[crate::tc::types::Pred]| -> Vec<(String, Vec<crate::tc::types::Ty>)> {
+                        preds.iter().map(|p| (p.class.clone(), p.args.iter().map(|a| self.checker.normalize(a)).collect())).collect()
+                    };
+                    let bsupers = norm_preds(&boot_cls.supers);
+                    let fsupers = norm_preds(&full.supers);
+                    if bsupers.len() != fsupers.len() || !bsupers.iter().all(|p| fsupers.contains(p)) {
+                        return Err(crate::diagnostic::error(&shown, Some(&src), loc, &format!(
+                            "Superclasses of class ‘{class}’ differ from its hs-boot declaration"
+                        )));
+                    }
+                }
+                if !boot_cls.methods.is_empty() {
+                    if boot_cls.methods.len() != full.methods.len() {
+                        return Err(crate::diagnostic::error(&shown, Some(&src), loc, &format!(
+                            "Methods of class ‘{class}’ differ from its hs-boot declaration"
+                        )));
+                    }
+                    for (mkey, bscheme) in &boot_cls.methods {
+                        let Some((_, fscheme)) = full.methods.iter().find(|(n, _)| n == mkey) else {
+                            return Err(crate::diagnostic::error(&shown, Some(&src), loc, &format!(
+                                "Method ‘{}’ of class ‘{class}’ is missing from the implementing module",
+                                crate::tc::types::unqualify(mkey),
+                            )));
+                        };
+                        let bty = self.checker.normalize(&bscheme.ty);
+                        let fty = self.checker.normalize(&fscheme.ty);
+                        if bscheme.nvars != fscheme.nvars || bty != fty || bscheme.preds != fscheme.preds {
+                            return Err(crate::diagnostic::error(&shown, Some(&src), loc, &format!(
+                                "The type of method ‘{}’ in class ‘{class}’ differs from its hs-boot declaration",
+                                crate::tc::types::unqualify(mkey),
+                            )));
+                        }
+                    }
+                }
+                for (method, _) in &boot_cls.methods {
+                    let boot_default = boot_cls.defaults.contains_key(method);
+                    let full_default = full.defaults.contains_key(method);
+                    if full_default == boot_default || !full.methods.iter().any(|(name, _)| name == method) {
                         continue;
                     }
-                    let method = crate::tc::types::unqualify(&method);
+                    let method = crate::tc::types::unqualify(method);
                     let status = |has_default| if has_default { "has a default" } else { "has no default" };
                     return Err(crate::diagnostic::error(&shown, Some(&src), loc, &format!(
                         "The default for method ‘{method}’ in class ‘{class}’ differs from its hs-boot declaration\nImplementation: {}\nHs-boot file:   {}",
