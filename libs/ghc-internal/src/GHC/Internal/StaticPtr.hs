@@ -49,12 +49,11 @@ module GHC.Internal.StaticPtr
   ) where
 
 import GHC.Internal.Data.Typeable       (Typeable)
-import GHC.Internal.Foreign.C.Types     (CInt(..))
-import GHC.Internal.Foreign.Marshal.Array (allocaArray, peekArray, withArray)
 import GHC.Internal.Base
-import GHC.Internal.Ptr             (Ptr(..), nullPtr)
 import GHC.Internal.Fingerprint     (Fingerprint(..), fingerprintString)
-import GHC.Internal.Real
+import GHC.Internal.IORef           (IORef, newIORef, readIORef, atomicModifyIORef')
+import GHC.Internal.IO.Unsafe       (unsafePerformIO)
+import GHC.Internal.Unsafe.Coerce   (unsafeCoerce)
 import GHC.Internal.Word            (Word64(..))
 import GHC.Internal.Text.Show
 
@@ -63,6 +62,22 @@ import GHC.Internal.Text.Show
 data StaticPtr a = StaticPtr Word64# Word64# -- The flattened Fingerprint is
                                              -- convenient in the compiler.
                              StaticPtrInfo a
+
+data SomeStaticPtr = forall a. SomeStaticPtr (StaticPtr a)
+
+{-# NOINLINE sptTable #-}
+sptTable :: IORef [(StaticKey, SomeStaticPtr)]
+sptTable = unsafePerformIO (newIORef [])
+
+sptInsert :: StaticKey -> StaticPtr a -> StaticPtr a
+sptInsert k sp = unsafePerformIO $ do
+    atomicModifyIORef' sptTable (\xs -> (insertKey k (SomeStaticPtr sp) xs, ()))
+    return sp
+  where
+    insertKey key val [] = [(key, val)]
+    insertKey key val (kv@(k', _) : rest)
+      | key == k' = kv : rest
+      | otherwise = kv : insertKey key val rest
 
 -- | Dereferences a static pointer.
 deRefStaticPtr :: StaticPtr a -> a
@@ -84,14 +99,14 @@ staticKey (StaticPtr w0 w1 _ _) = Fingerprint (W64# w0) (W64# w1)
 -- of the returned 'StaticPtr' does not match the expected one.
 --
 unsafeLookupStaticPtr :: StaticKey -> IO (Maybe (StaticPtr a))
-unsafeLookupStaticPtr (Fingerprint w1 w2) = do
-    ptr@(Ptr addr) <- withArray [w1, w2] hs_spt_lookup
-    if (ptr == nullPtr)
-    then return Nothing
-    else case addrToAny# addr of
-           (# spe #) -> return (Just spe)
-
-foreign import ccall unsafe hs_spt_lookup :: Ptr Word64 -> IO (Ptr a)
+unsafeLookupStaticPtr k = do
+    xs <- readIORef sptTable
+    return (go xs)
+  where
+    go [] = Nothing
+    go ((k', SomeStaticPtr sp) : rest)
+      | k == k'   = Just (unsafeCoerce sp)
+      | otherwise = go rest
 
 -- | A class for things buildable from static pointers.
 --
@@ -110,8 +125,8 @@ instance IsStatic StaticPtr where
 -- @(line, col)@. The key is GHC's: the fingerprint of @unit:module:n@.
 mkStaticPtr# :: (IsStatic p, Typeable a) => [Char] -> [Char] -> Int -> Int -> Int -> a -> p a
 mkStaticPtr# unit modl n line col v
-  | Fingerprint (W64# w0) (W64# w1) <- fingerprintString (unit ++ ":" ++ modl ++ ":" ++ show n)
-  = fromStaticPtr (StaticPtr w0 w1 (StaticPtrInfo unit modl (line, col)) v)
+  | key@(Fingerprint (W64# w0) (W64# w1)) <- fingerprintString (unit ++ ":" ++ modl ++ ":" ++ show n)
+  = fromStaticPtr (sptInsert key (StaticPtr w0 w1 (StaticPtrInfo unit modl (line, col)) v))
 
 -- | Miscellaneous information available for debugging purposes.
 data StaticPtrInfo = StaticPtrInfo
@@ -132,13 +147,6 @@ staticPtrInfo (StaticPtr _ _ n _) = n
 -- | A list of all known keys.
 staticPtrKeys :: IO [StaticKey]
 staticPtrKeys = do
-    keyCount <- hs_spt_key_count
-    allocaArray (fromIntegral keyCount) $ \p -> do
-      count <- hs_spt_keys p keyCount
-      peekArray (fromIntegral count) p >>=
-        mapM (\pa -> peekArray 2 pa >>= \[w1, w2] -> return $ Fingerprint w1 w2)
+    xs <- readIORef sptTable
+    return (map (\(k, _) -> k) xs)
 {-# NOINLINE staticPtrKeys #-}
-
-foreign import ccall unsafe hs_spt_key_count :: IO CInt
-
-foreign import ccall unsafe hs_spt_keys :: Ptr a -> CInt -> IO CInt

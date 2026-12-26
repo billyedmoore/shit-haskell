@@ -872,6 +872,14 @@ fn call_state(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
             copy_buf(&src, so, &dst, dof, n);
             Ok(unit_value())
         })(),
+        "setAddrRange#" if matches!(rt.force(&args[0]), Ok(Value::Int(_))) => (|| {
+            let dst = raw_ptr(rt, &args[0])?;
+            let n = int_arg(rt, &args[1])?.max(0) as usize;
+            let c = int_arg(rt, &args[2])? as u8;
+            // SAFETY: C memory sized by the caller for `n` bytes.
+            unsafe { std::ptr::write_bytes(dst, c, n) };
+            Ok(unit_value())
+        })(),
         "setAddrRange#" => (|| {
             let (dst, dof) = bytes_of(rt, &args[0])?;
             let n = int_arg(rt, &args[1])?.max(0) as usize;
