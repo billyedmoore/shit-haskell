@@ -1,0 +1,6 @@
+module AbsNT (Secret, mkSecret, unSecret) where
+newtype Secret = Secret Int deriving (Show, Eq)
+mkSecret :: Int -> Secret
+mkSecret = Secret
+unSecret :: Secret -> Int
+unSecret (Secret n) = n
