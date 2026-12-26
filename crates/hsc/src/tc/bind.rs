@@ -1267,8 +1267,16 @@ impl Checker {
         for w in residual {
             let p = self.metas_zonk_pred(&w.pred);
             if p.class == "GHC.Types.Coercible" {
-                ev_binds.push((w.ev, Core::Con("Builtin.()".into(), vec![])));
-                continue;
+                let has_skol = p.args.iter().any(|a| mentions(a, &skolems));
+                let has_meta = p.args.iter().any(|a| self.has_metas(a));
+                let stuck_skol = has_skol
+                    && !has_meta
+                    && !self.pred_mentions_poisoned_meta(&p)
+                    && !self.has_open_coercible_given();
+                if !stuck_skol {
+                    ev_binds.push((w.ev, Core::Con("Builtin.()".into(), vec![])));
+                    continue;
+                }
             }
             if self.pred_mentions_poisoned_meta(&p) {
                 ev_binds.push((w.ev, Core::Fail("poisoned".into())));

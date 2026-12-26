@@ -3552,7 +3552,28 @@ impl Checker {
                 self.loc = *loc;
                 self.err("Illegal visible type pattern in this position")
             }
-            Pat::PatSyn(_, inner, _, _) => self.check_pat_usage(inner, ty, track),
+            Pat::PatSyn(cq, inner, _, loc) => {
+                let key = self.resolve_key(&qkey(cq));
+                if let Some(scheme) = self.env.patsyn_req.get(&key).cloned() {
+                    let (res_ty, preds, _) = self.metas.instantiate(&scheme, self.level);
+                    let saved = self.loc;
+                    self.loc = *loc;
+                    let unified = self.unify_at(&res_ty, ty).is_ok();
+                    self.loc = saved;
+                    if unified {
+                        for pred in preds {
+                            let ev = self.fresh_name("ps");
+                            self.wanted.push(Wanted {
+                                pred,
+                                ev,
+                                loc: *loc,
+                                origin: super::WantedOrigin::Other,
+                            });
+                        }
+                    }
+                }
+                self.check_pat_usage(inner, ty, track)
+            }
             Pat::OpChain(..) => self.err("internal: unresolved pattern operator"),
             Pat::Splice(..) => self.err("internal: unexpanded pattern splice"),
         }

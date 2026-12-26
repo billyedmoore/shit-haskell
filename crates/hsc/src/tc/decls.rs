@@ -1122,6 +1122,12 @@ impl Checker {
                 self.record_error(e);
             }
         }
+        // 5b. Required constraints from pattern synonym signatures (`pattern P :: req => ... -> res`).
+        for d in decls {
+            if let Decl::PatSynSig { names, ty, loc } = d {
+                self.register_patsyn_req(names, ty, *loc);
+            }
+        }
         // 6. Top-level values.
         let is_rule = |d: &Decl| matches!(d, Decl::Fun { name, .. } if name.starts_with(crate::rename::RULE_PREFIX));
         let value_decls: Vec<Decl> = decls
@@ -2812,6 +2818,17 @@ impl Checker {
             }
             // A head may name a data family instance: it is the representation type then.
             let converted = self.convert_type(a, &mut tvs)?;
+            if !derived {
+                if let Some(tf) = self.first_type_synonym_family(&converted) {
+                    return Err(TcError {
+                        loc: a.loc(),
+                        msg: format!(
+                            "Illegal type synonym family application ‘{}’ in instance",
+                            super::types::unqualify(&tf)
+                        ),
+                    });
+                }
+            }
             let normalized = self.normalize(&converted);
             if contains_polytype(&normalized) {
                 return Err(TcError {
@@ -4443,7 +4460,6 @@ impl Checker {
                     None => self.fresh_derived_dict("GND", &cls_name, &dd.name),
                 };
                 declared.insert(dict.clone(), Some(dd.loc));
-                let has_supers = self.env.classes.get(&cls_name).is_some_and(|c| !c.supers.is_empty());
                 let is_orphan = InstInfo::compute_is_orphan(&dict, &cls_name, &heads, &[], Some(&self.env.families));
                 self.env.instances.push(InstInfo {
                     class: cls_name.clone(),
@@ -4459,36 +4475,114 @@ impl Checker {
                 });
                 let rep_args = deferred_rep.as_ref().map_or_else(|| ctx[0].args.clone(), |p| p.args.clone());
                 self.derive_assoc_types(&cls_name, &heads, &rep_args, tvs_len as u32);
-                if let Some(rep_pred) = deferred_rep {
-                    pending.push(PendingNewtypeBody {
-                        dict,
-                        class: cls_name,
-                        head: heads,
-                        nvars: tvs_len as u32,
-                        ctx,
-                        rep_pred,
-                        check_coercible: standalone.is_some(),
-                        loc: dd.loc,
-                    });
-                } else if has_supers {
-                    let rep_pred = ctx[0].clone();
-                    pending.push(PendingNewtypeBody {
-                        dict,
-                        class: cls_name,
-                        head: heads,
-                        nvars: tvs_len as u32,
-                        ctx,
-                        rep_pred,
-                        check_coercible: standalone.is_some(),
-                        loc: dd.loc,
-                    });
-                } else {
-                    let p = self.fresh_name("gd");
-                    self.out.push(TopBind { name: dict, body: Core::Lam(p.clone(), Box::new(Core::Var(p))) });
-                }
+                let rep_pred = deferred_rep.unwrap_or_else(|| ctx[0].clone());
+                pending.push(PendingNewtypeBody {
+                    dict,
+                    class: cls_name,
+                    head: heads,
+                    nvars: tvs_len as u32,
+                    ctx,
+                    rep_pred,
+                    check_coercible: standalone.is_some(),
+                    loc: dd.loc,
+                });
             }
         }
         Ok(())
+    }
+
+    fn first_type_synonym_family(&self, ty: &Ty) -> Option<String> {
+        match ty.strip_kind_sig() {
+            Ty::Con(c) => self.env.families.get(c).is_some_and(|f| !f.data).then(|| c.clone()),
+            Ty::App(f, a) => self.first_type_synonym_family(f).or_else(|| self.first_type_synonym_family(a)),
+            Ty::Forall(_, _, b) | Ty::ForallVis(_, b) | Ty::Qual(_, b) => self.first_type_synonym_family(b),
+            _ => None,
+        }
+    }
+
+    fn register_patsyn_req(&mut self, names: &[String], ty: &Type, loc: Loc) {
+        fn collect_gens(ty: &Ty, out: &mut HashSet<u32>) {
+            match ty {
+                Ty::Gen(i) => { out.insert(*i); }
+                Ty::App(f, a) => { collect_gens(f, out); collect_gens(a, out); }
+                Ty::Forall(_, ps, b) | Ty::Qual(ps, b) => {
+                    for p in ps {
+                        for a in &p.args {
+                            collect_gens(a, out);
+                        }
+                    }
+                    collect_gens(b, out);
+                }
+                Ty::ForallVis(_, b) => collect_gens(b, out),
+                _ => {}
+            }
+        }
+        let mut cur = ty;
+        let mut tvs: Vec<String> = Vec::new();
+        if let Type::Forall { binders, body, .. } = cur {
+            for b in binders {
+                if !tvs.contains(&b.name) {
+                    tvs.push(b.name.clone());
+                }
+            }
+            cur = body;
+        }
+        let Type::Qual(req_cs, after_req) = cur else { return };
+        let req_cs: Vec<&Type> = req_cs
+            .iter()
+            .filter(|c| !matches!(c, Type::Con(q, _) if q.name == "()") && !matches!(c, Type::Tuple(v, _) if v.is_empty()))
+            .collect();
+        if req_cs.is_empty() {
+            return;
+        }
+        let mut body = after_req.as_ref();
+        loop {
+            match body {
+                Type::Forall { body: b, .. } | Type::Qual(_, b) | Type::Fun(_, b) | Type::MultFun(_, _, b) => {
+                    body = b;
+                }
+                _ => break,
+            }
+        }
+        let saved_loc = self.loc;
+        self.loc = loc;
+        let mut preds = Vec::new();
+        let mut ok = true;
+        for c in req_cs {
+            match self.convert_context_item(c, &mut tvs) {
+                Ok(ps) => preds.extend(ps),
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        let res_ty = if ok { self.convert_type(body, &mut tvs).ok() } else { None };
+        self.loc = saved_loc;
+        let Some(res_ty) = res_ty else { return };
+        let mut res_gens = HashSet::new();
+        collect_gens(&res_ty, &mut res_gens);
+        preds.retain(|p| {
+            let mut pg = HashSet::new();
+            for a in &p.args {
+                collect_gens(a, &mut pg);
+            }
+            pg.is_subset(&res_gens)
+        });
+        if preds.is_empty() {
+            return;
+        }
+        let scheme = Scheme {
+            nvars: tvs.len() as u32,
+            preds,
+            ty: res_ty,
+            names: tvs,
+            visible: Vec::new(),
+            lifted_vars: Vec::new(),
+        };
+        for name in names {
+            self.env.patsyn_req.insert(format!("{}.{name}", self.module), scheme.clone());
+        }
     }
 
     /// The associated type instances of a newtype-derived or via-derived instance: each of the
@@ -4633,6 +4727,60 @@ impl Checker {
         let cls_info = self.env.classes.get(&pending.class).cloned();
         let mut dict_expr = Core::Var(ev.clone());
         if let Some(info) = cls_info {
+            if info.nparams as usize == pending.head.len()
+                && info.nparams as usize == pending.rep_pred.args.len()
+            {
+                let rep_head_skols: Vec<Ty> =
+                    pending.rep_pred.args.iter().map(|t| subst_gen(t, &skolems)).collect();
+                let target_head_skols: Vec<Ty> =
+                    pending.head.iter().map(|t| subst_gen(t, &skolems)).collect();
+                let open_given = self.has_open_coercible_given();
+                for (mname, mscheme) in &info.methods {
+                    if (mscheme.nvars as usize) < (info.nparams as usize) {
+                        continue;
+                    }
+                    let m_extra = mscheme.nvars as usize - info.nparams as usize;
+                    let mskols: Vec<Ty> = (0..m_extra)
+                        .map(|i| self.metas.fresh_skolem(&format!("nm{i}")))
+                        .collect();
+                    let mut rep_sub = rep_head_skols.clone();
+                    let mut head_sub = target_head_skols.clone();
+                    rep_sub.extend(mskols.iter().cloned());
+                    head_sub.extend(mskols);
+                    let mut rep_mty = subst_gen(&mscheme.ty, &rep_sub);
+                    let mut head_mty = subst_gen(&mscheme.ty, &head_sub);
+                    if mscheme.preds.len() > 1 {
+                        let rep_ps: Vec<Pred> = mscheme.preds[1..]
+                            .iter()
+                            .map(|p| super::types::subst_gen_pred(p, &rep_sub))
+                            .collect();
+                        let head_ps: Vec<Pred> = mscheme.preds[1..]
+                            .iter()
+                            .map(|p| super::types::subst_gen_pred(p, &head_sub))
+                            .collect();
+                        rep_mty = Ty::Qual(rep_ps, std::rc::Rc::new(rep_mty));
+                        head_mty = Ty::Qual(head_ps, std::rc::Rc::new(head_mty));
+                    }
+                    let ok = match self.check_coercible(&rep_mty, &head_mty) {
+                        super::solve::CoerceResult::Solved => true,
+                        super::solve::CoerceResult::Defer => open_given,
+                        super::solve::CoerceResult::Fail(_) => false,
+                    };
+                    if !ok {
+                        self.givens.truncate(givens_len);
+                        let r_show = self.show(&rep_mty);
+                        let l_show = self.show(&head_mty);
+                        return Err(TcError {
+                            loc: pending.loc,
+                            msg: format!(
+                                "Couldn't match representation of type ‘{r_show}’ with that of ‘{l_show}’\n  arising from the coercion of the method ‘{}’ in the ‘deriving’ clause for ‘{}’",
+                                super::types::unqualify(mname),
+                                super::types::unqualify(&pending.class),
+                            ),
+                        });
+                    }
+                }
+            }
             let nsupers = info.supers.len();
             let nmethods = info.methods.len();
             let total_fields = nsupers + nmethods;

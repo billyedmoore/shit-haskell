@@ -59,6 +59,40 @@ impl Checker {
         Ok(ty)
     }
 
+    /// True if `ty` is a polymorphic/qualified value type (not a quantified constraint),
+    /// which cannot appear as a type constructor/list/tuple argument without `ImpredicativeTypes`.
+    fn is_impredicative_arg(&self, ty: &Ty) -> bool {
+        let t = ty.strip_kind_sig();
+        let is_poly = match t {
+            Ty::Forall(ids, preds, _) => !ids.is_empty() || !preds.is_empty(),
+            Ty::ForallVis(..) => true,
+            Ty::Qual(preds, _) => !preds.is_empty(),
+            _ => false,
+        };
+        if !is_poly {
+            return false;
+        }
+        let mut inner = t;
+        loop {
+            inner = inner.strip_kind_sig();
+            match inner {
+                Ty::Forall(_, _, b) | Ty::ForallVis(_, b) | Ty::Qual(_, b) => inner = b,
+                _ => break,
+            }
+        }
+        let (head, args) = inner.split_apps();
+        match head {
+            Ty::Con(c) => !(self.env.classes.contains_key(c)
+                || super::solve::is_eq_class(c)
+                || c == "GHC.Types.Coercible"
+                || c == "Builtin.()"
+                || c.starts_with("Builtin.Tuple")
+                || self.env.families.get(c).is_some_and(|f| !f.data)),
+            Ty::Gen(_) | Ty::Bound(_) | Ty::Skol(..) if !args.is_empty() => false,
+            _ => true,
+        }
+    }
+
     /// Converts a type. Type variables are looked up in (or appended to) `tvs`, so that
     /// the caller decides how they are quantified.
     pub fn convert_type(&mut self, t: &Type, tvs: &mut Vec<String>) -> TR<Ty> {
@@ -92,8 +126,29 @@ impl Checker {
                     _ => None,
                 };
                 let mut arg_tys = Vec::with_capacity(args.len());
-                for a in args {
+                for a in &args {
                     arg_tys.push(self.convert_type(a, tvs)?);
+                }
+                if !self.impredicative_types {
+                    let allow_poly_args = match head {
+                        Type::Con(q, _) => {
+                            let name = global_tycon_name(q);
+                            name == super::types::ARROW
+                                || name == super::types::FUN
+                                || self.env.synonyms.contains_key(&name)
+                        }
+                        _ => false,
+                    };
+                    if !allow_poly_args {
+                        for (a_ast, a_ty) in args.iter().zip(&arg_tys) {
+                            if self.is_impredicative_arg(a_ty) {
+                                return Err(TcError {
+                                    loc: a_ast.loc(),
+                                    msg: "Illegal polymorphic type in type argument\nEnable ImpredicativeTypes to permit impredicative polymorphism.".into(),
+                                });
+                            }
+                        }
+                    }
                 }
                 if let Some(h) = var_head {
                     return Ok(Ty::apps(h, arg_tys));
@@ -122,11 +177,27 @@ impl Checker {
                 let b = self.convert_type(b, tvs)?;
                 Ty::mult_fun(m, a, b)
             }
-            Type::List(e, _) => Ty::list(self.convert_type(e, tvs)?),
-            Type::Tuple(ts, _) => {
+            Type::List(e, loc) => {
+                let et = self.convert_type(e, tvs)?;
+                if !self.impredicative_types && self.is_impredicative_arg(&et) {
+                    return Err(TcError {
+                        loc: *loc,
+                        msg: "Illegal polymorphic type in list element type\nEnable ImpredicativeTypes to permit impredicative polymorphism.".into(),
+                    });
+                }
+                Ty::list(et)
+            }
+            Type::Tuple(ts, loc) => {
                 let mut elems = Vec::with_capacity(ts.len());
                 for x in ts {
-                    elems.push(self.convert_type(x, tvs)?);
+                    let et = self.convert_type(x, tvs)?;
+                    if !self.impredicative_types && self.is_impredicative_arg(&et) {
+                        return Err(TcError {
+                            loc: *loc,
+                            msg: "Illegal polymorphic type in tuple element type\nEnable ImpredicativeTypes to permit impredicative polymorphism.".into(),
+                        });
+                    }
+                    elems.push(et);
                 }
                 Ty::tuple(elems)
             }

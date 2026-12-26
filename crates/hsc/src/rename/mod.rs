@@ -736,7 +736,7 @@ impl<'a> Renamer<'a> {
         // Rename declarations.
         let mut decls = Vec::with_capacity(m.decls.len());
         let mut errors = Vec::new();
-        let ordinary = m.decls.into_iter().filter(|d| !matches!(d, Decl::PatSyn { .. } | Decl::PatSynSig { .. }));
+        let ordinary = m.decls.into_iter().filter(|d| !matches!(d, Decl::PatSyn { .. }));
         for d in ordinary {
             match self.rename_top_decl(d) {
                 Ok(decl) => decls.push(decl),
@@ -2433,8 +2433,18 @@ impl<'a> Renamer<'a> {
                 return Err(RnError { loc, msg: "A declaration splice needs TemplateHaskell".into() })
             }
             // Pattern synonyms are resolved away before declarations are renamed.
-            Decl::PatSyn { loc, .. } | Decl::PatSynSig { loc, .. } => {
+            Decl::PatSyn { loc, .. } => {
                 return Err(RnError { loc, msg: "internal: pattern synonym reached the declaration pass".into() })
+            }
+            Decl::PatSynSig { names, ty, loc } => {
+                let prev_owners = self.unused.as_mut().map(|u| {
+                    u.set_top_owners(names.iter().map(|n| (n.clone(), true)).collect())
+                });
+                let renamed = self.partial_signature(ty, self.named_wildcards);
+                if let (Some(u), Some(prev)) = (&mut self.unused, prev_owners) {
+                    u.set_top_owners(prev);
+                }
+                Decl::PatSynSig { names, ty: renamed?, loc }
             }
             Decl::Many(_) => return Err(RnError { loc: Loc::default(), msg: "internal: grouped declarations reached the renamer".into() }),
             Decl::Sig { names, ty, loc } => {

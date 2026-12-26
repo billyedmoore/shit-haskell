@@ -4209,8 +4209,19 @@ impl Checker {
         for w in residual {
             if w.pred.class == "GHC.Types.Coercible" {
                 if w.pred.args.len() == 2 {
-                    if let CoerceResult::Fail(msg) = self.check_coercible(&w.pred.args[0], &w.pred.args[1]) {
-                        return Err(TcError { loc: w.loc, msg });
+                    match self.check_coercible(&w.pred.args[0], &w.pred.args[1]) {
+                        CoerceResult::Fail(msg) => return Err(TcError { loc: w.loc, msg }),
+                        CoerceResult::Defer
+                            if !self.has_metas(&w.pred.args[0])
+                                && !self.has_metas(&w.pred.args[1])
+                                && !self.has_open_coercible_given() =>
+                        {
+                            return Err(TcError {
+                                loc: w.loc,
+                                msg: format!("Could not deduce ‘{}’", self.show_pred(&w.pred)),
+                            });
+                        }
+                        _ => {}
                     }
                 }
                 coerce_binds.push((w.ev, Core::Con("Builtin.()".into(), vec![])));
@@ -5103,7 +5114,11 @@ impl Checker {
     /// Checks representational equality (`Coercible a b`) honouring role annotations,
     /// inferred datatype roles, newtype unwrapping, and given `Coercible`/equality constraints
     /// (including quantified constraints and superclasses of given class constraints).
-    fn check_coercible(&self, a: &Ty, b: &Ty) -> CoerceResult {
+    pub(super) fn has_open_coercible_given(&self) -> bool {
+        self.collect_given_coercible_pairs(true).1 || self.collect_given_quant_coercible_rules().1
+    }
+
+    pub(super) fn check_coercible(&self, a: &Ty, b: &Ty) -> CoerceResult {
         let (given_pairs, has_open_given) = self.collect_given_coercible_pairs(true);
         let (quant_rules, has_open_quant) = self.collect_given_quant_coercible_rules();
         self.check_coercible_rec(
@@ -5895,7 +5910,7 @@ fn ty_replace(t: &Ty, from: &Ty, to: &Ty) -> Ty {
     }
 }
 
-enum CoerceResult {
+pub(super) enum CoerceResult {
     Solved,
     Defer,
     Fail(String),

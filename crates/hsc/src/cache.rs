@@ -492,7 +492,7 @@ bin_struct!(TopBind { name, body });
 pub struct Snapshot {
     instances: usize,
     complete_sets: usize,
-    keys: [usize; 10],
+    keys: [usize; 11],
     family_eqns: FxHashMap<String, usize>,
     /// A boot interface already declared some of this module's names and instances.
     owner: Option<String>,
@@ -516,9 +516,10 @@ pub struct EnvDelta {
     pub kinds: Vec<(String, Kind)>,
     pub tycon_roles: Vec<(String, Vec<Role>)>,
     pub complete_sets: Vec<(Vec<String>, Option<String>)>,
+    pub patsyn_req: Vec<(String, Scheme)>,
 }
 
-bin_struct!(EnvDelta { data_decls, families, family_eqns, tycons, synonyms, datacons, classes, instances, values, fields, kinds, tycon_roles, complete_sets });
+bin_struct!(EnvDelta { data_decls, families, family_eqns, tycons, synonyms, datacons, classes, instances, values, fields, kinds, tycon_roles, complete_sets, patsyn_req });
 
 pub fn snapshot(env: &Env, kinds: &EnvMap<Kind>) -> Snapshot {
     Snapshot {
@@ -528,7 +529,7 @@ pub fn snapshot(env: &Env, kinds: &EnvMap<Kind>) -> Snapshot {
             env.data_decls.mark(), env.families.mark(), env.tycons.mark(),
             env.synonyms.mark(), env.datacons.mark(), env.classes.mark(),
             env.values.mark(), env.fields.mark(), kinds.mark(),
-            env.tycon_roles.mark(),
+            env.tycon_roles.mark(), env.patsyn_req.mark(),
         ],
         family_eqns: env.families.iter().map(|(n, f)| (n.clone(), f.equations.len())).collect(),
         owner: None,
@@ -603,6 +604,7 @@ pub fn delta(env: &Env, kinds: &EnvMap<Kind>, snap: &Snapshot, resolve: impl Fn(
         kinds: new(kinds, k[8], owner).into_iter().map(|(n, kd)| (n, resolve(&kd))).collect(),
         tycon_roles: new(&env.tycon_roles, k[9], owner),
         complete_sets: env.complete_sets[snap.complete_sets.min(env.complete_sets.len())..].to_vec(),
+        patsyn_req: new(&env.patsyn_req, k[10], owner),
     }
 }
 
@@ -629,11 +631,12 @@ pub fn apply(env: &mut Env, kinds: &mut EnvMap<Kind>, d: EnvDelta) {
             env.complete_sets.push(cs);
         }
     }
+    env.patsyn_req.extend(d.patsyn_req);
 }
 
 // ----- entries ---------------------------------------------------------------------------
 
-const MAGIC: &str = "hsc-module-cache 30";
+const MAGIC: &str = "hsc-module-cache 31";
 const CORE_MAGIC: &str = "hsc-module-core 1";
 
 /// Cached module metadata (everything needed to typecheck downstream modules without decoding
