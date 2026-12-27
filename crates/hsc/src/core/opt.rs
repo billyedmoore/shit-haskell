@@ -5728,6 +5728,7 @@ pub(crate) fn unpack_local_loop_con_args_filtered(
         let mut next_id = base_id.saturating_add(chunk_idx.saturating_mul(ULCA_ID_STRIDE));
         let id_limit = next_id.saturating_add(ULCA_ID_STRIDE);
         let mut local_changed = Vec::new();
+        let mut env = UlcaEnv::default();
         for b in chunk.iter_mut() {
             if b.name.contains(".$rule%") || b.name == "GHC.Magic.noinline" {
                 continue;
@@ -5735,7 +5736,12 @@ pub(crate) fn unpack_local_loop_con_args_filtered(
             if only.is_some_and(|set| !set.contains(&b.name)) {
                 continue;
             }
-            let mut env = UlcaEnv::default();
+            if !has_single_lambda_let(&b.body) {
+                continue;
+            }
+            env.next_ver = 0;
+            env.versions.clear();
+            env.local_cons.clear();
             let mut did = false;
             ulca_walk(&mut b.body, &mut env, &mut next_id, id_limit, &mut did);
             if did {
@@ -5750,6 +5756,27 @@ pub(crate) fn unpack_local_loop_con_args_filtered(
         changed.extend(c);
     }
     changed
+}
+
+fn has_single_lambda_let(e: &Core) -> bool {
+    match e {
+        Core::Var(_) | Core::Lit(_) | Core::Fail(_) => false,
+        Core::App(f, a) => has_single_lambda_let(f) || has_single_lambda_let(a),
+        Core::Lam(_, b) => has_single_lambda_let(b),
+        Core::Let(bs, body) => {
+            (bs.len() == 1 && matches!(bs[0].1, Core::Lam(..)))
+                || bs.iter().any(|(_, r)| has_single_lambda_let(r))
+                || has_single_lambda_let(body)
+        }
+        Core::Case(s, _, alts) => {
+            has_single_lambda_let(s)
+                || alts.iter().any(|a| {
+                    let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
+                    has_single_lambda_let(b)
+                })
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => args.iter().any(has_single_lambda_let),
+    }
 }
 
 #[derive(Default)]

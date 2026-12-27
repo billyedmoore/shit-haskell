@@ -868,6 +868,7 @@ fn simplify_after_pass1(
             true,
             whole_program,
             None,
+            None,
         );
     } else {
         pass_full(binds, 0, rules, strict_cons, whole_program || pkg_cache_mode);
@@ -965,7 +966,9 @@ fn simplify_after_pass1(
                 } else {
                     prev_changed.as_ref()
                 };
-                let mut eta_changed = eta_expand_ex(binds, scope, rules, true);
+                let pre_bottom = (rec_graph.initialized && rec_graph.dirty.is_empty())
+                    .then_some(&rec_graph.bottom_fns);
+                let mut eta_changed = eta_expand_ex_with(binds, scope, rules, true, pre_bottom);
                 if whole_program {
                     eta_changed.extend(global_call_arity_eta_expand(&mut binds[own_start..]));
                 }
@@ -1037,7 +1040,7 @@ fn simplify_after_pass1(
         let mut to_clean = spec_changed;
         to_clean.extend(global_whnf.keys().cloned());
         to_clean.extend(local_whnf.keys().cloned());
-        let rec = rec_graph.refresh(binds, &post_rules.inlines).clone();
+        let _ = rec_graph.refresh(binds, &post_rules.inlines);
         pass_with_whnf(
             binds,
             0,
@@ -1048,7 +1051,8 @@ fn simplify_after_pass1(
             &local_whnf,
             false,
             false,
-            Some(rec),
+            Some(&rec_graph.recursive),
+            Some(&rec_graph.bottom_fns),
         );
         rec_graph.mark_dirty(to_clean.iter());
         step("caller_whnf_clean", binds, t0);
@@ -5066,6 +5070,16 @@ fn eta_expand_ex(
     rules: &Rules,
     expand_inlines: bool,
 ) -> HashSet<String> {
+    eta_expand_ex_with(binds, only, rules, expand_inlines, None)
+}
+
+fn eta_expand_ex_with(
+    binds: &mut [TopBind],
+    only: Option<&HashSet<String>>,
+    rules: &Rules,
+    expand_inlines: bool,
+    precomputed_bottom_fns: Option<&HashMap<String, usize>>,
+) -> HashSet<String> {
     if only.is_some_and(|o| o.is_empty()) {
         return HashSet::default();
     }
@@ -5112,14 +5126,22 @@ fn eta_expand_ex(
             orig_work_arity,
             cache: std::cell::RefCell::new(init_cache),
         };
-        let (mut state_fns, bottom_fns) = if expand_inlines {
+        let computed_bottom_fns;
+        let (mut state_fns, bottom_fns): (HashSet<String>, &HashMap<String, usize>) = if expand_inlines {
             let work_map: HashMap<usize, &Core> = work.iter().map(|(i, body)| (*i, body)).collect();
             let body_of = |i: usize| -> &Core { work_map.get(&i).copied().unwrap_or(&binds[i].body) };
-            let bottom_fns = compute_bottom_fns_with(binds, &body_of);
-            let state_fns = compute_state_token_fns(binds, &body_of, &bottom_fns, &arity);
-            (state_fns, bottom_fns)
+            let bf = match precomputed_bottom_fns {
+                Some(b) => b,
+                None => {
+                    computed_bottom_fns = compute_bottom_fns_with(binds, &body_of);
+                    &computed_bottom_fns
+                }
+            };
+            let state_fns = compute_state_token_fns(binds, &index, &body_of, bf, &arity);
+            (state_fns, bf)
         } else {
-            (HashSet::default(), HashMap::default())
+            computed_bottom_fns = HashMap::default();
+            (HashSet::default(), &computed_bottom_fns)
         };
         let mut local_state: HashMap<String, (usize, bool)> = HashMap::default();
         let mut local = HashMap::default();
@@ -5136,7 +5158,7 @@ fn eta_expand_ex(
                             local_state.clear();
                             let ctx = StateEtaCtx {
                                 state_fns: &state_fns,
-                                bottom_fns: &bottom_fns,
+                                bottom_fns,
                             };
                             returns_state_action(params(body).1, ctx, &mut local_state, &arity)
                         };
@@ -5166,12 +5188,15 @@ fn eta_expand_ex(
                     }
                     let (ps, inner) = params(body);
                     let n = ps.len();
+                    if n == 0 || n >= 12 || !may_return_state_action(inner) {
+                        continue;
+                    }
                     local_state.clear();
                     let ctx = StateEtaCtx {
                         state_fns: &state_fns,
-                        bottom_fns: &bottom_fns,
+                        bottom_fns,
                     };
-                    if n >= 1 && n < 12 && returns_state_action(inner, ctx, &mut local_state, &arity) {
+                    if returns_state_action(inner, ctx, &mut local_state, &arity) {
                         arity.update(name.clone(), n + 1);
                         add_param(body, &mut fresh);
                         state_fns.insert(name.clone());
@@ -5192,7 +5217,7 @@ fn eta_expand_ex(
             if unique_binders(body, &index, &mut HashSet::default()) {
                 let state_ctx = expand_inlines.then_some(StateEtaCtx {
                     state_fns: &state_fns,
-                    bottom_fns: &bottom_fns,
+                    bottom_fns,
                 });
                 local_state.clear();
                 eta_locals(body, &arity, &calls, &mut local, state_ctx, &mut local_state, &mut fresh);
@@ -5246,13 +5271,21 @@ fn eta_expand_ex(
         index: &index,
         arities: std::cell::RefCell::new(arity_vec),
     };
-    let (mut state_fns, bottom_fns) = if expand_inlines {
+    let computed_bottom_fns;
+    let (mut state_fns, bottom_fns): (HashSet<String>, &HashMap<String, usize>) = if expand_inlines {
         let body_of = |i: usize| -> &Core { &bodies[i] };
-        let bottom_fns = compute_bottom_fns_with(binds, &body_of);
-        let state_fns = compute_state_token_fns(binds, &body_of, &bottom_fns, &arity);
-        (state_fns, bottom_fns)
+        let bf = match precomputed_bottom_fns {
+            Some(b) => b,
+            None => {
+                computed_bottom_fns = compute_bottom_fns_with(binds, &body_of);
+                &computed_bottom_fns
+            }
+        };
+        let state_fns = compute_state_token_fns(binds, &index, &body_of, bf, &arity);
+        (state_fns, bf)
     } else {
-        (HashSet::default(), HashMap::default())
+        computed_bottom_fns = HashMap::default();
+        (HashSet::default(), &computed_bottom_fns)
     };
     let mut local_buf = HashMap::default();
     let mut local_state: HashMap<String, (usize, bool)> = HashMap::default();
@@ -5275,7 +5308,7 @@ fn eta_expand_ex(
                         local_state.clear();
                         let ctx = StateEtaCtx {
                             state_fns: &state_fns,
-                            bottom_fns: &bottom_fns,
+                            bottom_fns,
                         };
                         returns_state_action(params(body).1, ctx, &mut local_state, &arity)
                     };
@@ -5293,33 +5326,51 @@ fn eta_expand_ex(
         }
     }
     if expand_inlines {
-        for _round in 0..8 {
-            let mut round_added = false;
-            for (i, body) in bodies.iter_mut().enumerate() {
+        let mut cands: Vec<usize> = bodies
+            .iter()
+            .enumerate()
+            .filter_map(|(i, body)| {
                 if expanded_all[i] {
-                    continue;
+                    return None;
                 }
                 let name = &binds[i].name;
                 if is_rule_binding(name) || name == ONE_SHOT || state_fns.contains(name) {
+                    return None;
+                }
+                let (ps, inner) = params(body);
+                let n = ps.len();
+                (n >= 1 && n < 12 && may_return_state_action(inner)).then_some(i)
+            })
+            .collect();
+        for _round in 0..8 {
+            let mut round_added = false;
+            let mut next_cands = Vec::with_capacity(cands.len());
+            for i in cands {
+                let name = &binds[i].name;
+                if state_fns.contains(name) {
                     continue;
                 }
+                let body = &mut bodies[i];
                 let (ps, inner) = params(body);
                 let n = ps.len();
                 local_state.clear();
                 let ctx = StateEtaCtx {
                     state_fns: &state_fns,
-                    bottom_fns: &bottom_fns,
+                    bottom_fns,
                 };
-                if n >= 1 && n < 12 && returns_state_action(inner, ctx, &mut local_state, &arity) {
+                if returns_state_action(inner, ctx, &mut local_state, &arity) {
                     arity.arities.borrow_mut()[i] = n + 1;
                     add_param(body, &mut fresh);
                     state_fns.insert(name.clone());
                     changed.insert(name.clone());
                     expanded_all[i] = true;
                     round_added = true;
+                } else {
+                    next_cands.push(i);
                 }
             }
-            if !round_added {
+            cands = next_cands;
+            if !round_added || cands.is_empty() {
                 break;
             }
         }
@@ -5331,7 +5382,7 @@ fn eta_expand_ex(
     };
     let state_ctx_opt = expand_inlines.then_some(StateEtaCtx {
         state_fns: &state_fns,
-        bottom_fns: &bottom_fns,
+        bottom_fns,
     });
     const ETA_FRESH_STRIDE: u64 = 1 << 16;
     let fresh_base = fresh;
@@ -5785,40 +5836,128 @@ fn uses_var_only_as_state_token_ex<A: ArityLookup>(
 /// hack seed for post-phase-0 eta-expansion of `IO`/`ST` actions).
 fn compute_state_token_fns<'a, A: ArityLookup>(
     binds: &'a [TopBind],
+    index: &HashMap<&'a str, usize>,
     body_of: impl Fn(usize) -> &'a Core,
     bottom_fns: &HashMap<String, usize>,
     arity: &A,
 ) -> HashSet<String> {
-    let mut state_fns: HashSet<String> = HashSet::default();
-    let mut local_state: HashMap<String, (usize, bool)> = HashMap::default();
-    for _round in 0..8 {
-        let mut added = false;
-        for (i, b) in binds.iter().enumerate() {
-            if is_rule_binding(&b.name) || b.name == ONE_SHOT || state_fns.contains(&b.name) {
-                continue;
+    fn scan_state_seed<'a>(
+        e: &'a Core,
+        last_p: &str,
+        index: &HashMap<&'a str, usize>,
+        saw_last_p: &mut bool,
+        has_seed: &mut bool,
+        callees: &mut Vec<usize>,
+    ) {
+        match e {
+            Core::Var(v) => {
+                if v == last_p {
+                    *saw_last_p = true;
+                } else if v == "GHC.Prim.keepAlive#" {
+                    *has_seed = true;
+                } else if let Some(&gi) = index.get(v.as_str()) {
+                    callees.push(gi);
+                }
             }
-            let body = body_of(i);
-            let (ps, inner) = params(body);
-            if ps.is_empty() {
-                continue;
+            Core::Lit(_) | Core::Fail(_) => {}
+            Core::App(f, a) => {
+                scan_state_seed(f, last_p, index, saw_last_p, has_seed, callees);
+                scan_state_seed(a, last_p, index, saw_last_p, has_seed, callees);
             }
-            let last_p = ps[ps.len() - 1];
-            local_state.clear();
-            let mut saw = false;
-            let mut fuel = STATE_ETA_FUEL;
-            let ctx = StateEtaCtx {
-                state_fns: &state_fns,
-                bottom_fns,
-            };
-            if uses_var_only_as_state_token_ex(inner, last_p, ctx, &mut local_state, arity, &mut saw, 0, &mut fuel)
-                && saw
-            {
-                state_fns.insert(b.name.clone());
-                added = true;
+            Core::Lam(_, b) => scan_state_seed(b, last_p, index, saw_last_p, has_seed, callees),
+            Core::Let(bs, body) => {
+                for (_, r) in bs {
+                    scan_state_seed(r, last_p, index, saw_last_p, has_seed, callees);
+                }
+                scan_state_seed(body, last_p, index, saw_last_p, has_seed, callees);
+            }
+            Core::Case(s, _, alts) => {
+                scan_state_seed(s, last_p, index, saw_last_p, has_seed, callees);
+                for a in alts {
+                    let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
+                    scan_state_seed(b, last_p, index, saw_last_p, has_seed, callees);
+                }
+            }
+            Core::Con(_, args) => {
+                for a in args {
+                    scan_state_seed(a, last_p, index, saw_last_p, has_seed, callees);
+                }
+            }
+            Core::Prim(p, args) => {
+                if state_token_arg_idx(p, args.len(), true).is_some() {
+                    *has_seed = true;
+                }
+                for a in args {
+                    scan_state_seed(a, last_p, index, saw_last_p, has_seed, callees);
+                }
             }
         }
-        if !added {
-            break;
+    }
+
+    let n = binds.len();
+    let mut rev_callers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut queued = vec![false; n];
+    let mut callees: Vec<usize> = Vec::new();
+    for (i, b) in binds.iter().enumerate() {
+        if is_rule_binding(&b.name) || b.name == ONE_SHOT {
+            continue;
+        }
+        let (ps, inner) = params(body_of(i));
+        if ps.is_empty() {
+            continue;
+        }
+        let last_p = ps[ps.len() - 1];
+        let mut saw_last_p = false;
+        let mut has_seed = false;
+        callees.clear();
+        scan_state_seed(inner, last_p, index, &mut saw_last_p, &mut has_seed, &mut callees);
+        if !saw_last_p {
+            continue;
+        }
+        if has_seed {
+            queue.push_back(i);
+            queued[i] = true;
+        }
+        if !callees.is_empty() {
+            callees.sort_unstable();
+            callees.dedup();
+            for &callee in &callees {
+                if callee != i {
+                    rev_callers[callee].push(i);
+                }
+            }
+        }
+    }
+
+    let mut state_fns: HashSet<String> = HashSet::default();
+    let mut local_state: HashMap<String, (usize, bool)> = HashMap::default();
+    let mut checks = vec![0u8; n];
+    while let Some(i) = queue.pop_front() {
+        queued[i] = false;
+        if state_fns.contains(&binds[i].name) || checks[i] >= 8 {
+            continue;
+        }
+        checks[i] += 1;
+        let (ps, inner) = params(body_of(i));
+        let last_p = ps[ps.len() - 1];
+        local_state.clear();
+        let mut saw = false;
+        let mut fuel = STATE_ETA_FUEL;
+        let ctx = StateEtaCtx {
+            state_fns: &state_fns,
+            bottom_fns,
+        };
+        if uses_var_only_as_state_token_ex(inner, last_p, ctx, &mut local_state, arity, &mut saw, 0, &mut fuel)
+            && saw
+        {
+            state_fns.insert(binds[i].name.clone());
+            for &caller in &rev_callers[i] {
+                if !queued[caller] && checks[caller] < 8 && !state_fns.contains(&binds[caller].name) {
+                    queued[caller] = true;
+                    queue.push_back(caller);
+                }
+            }
         }
     }
     state_fns
@@ -10193,7 +10332,19 @@ fn pass(
 ) {
     let empty_global = HashMap::default();
     let empty_local = HashMap::default();
-    pass_with_whnf(binds, phase, rules, strict_cons, only, &empty_global, &empty_local, true, false, None);
+    pass_with_whnf(
+        binds,
+        phase,
+        rules,
+        strict_cons,
+        only,
+        &empty_global,
+        &empty_local,
+        true,
+        false,
+        None,
+        None,
+    );
 }
 
 /// Incremental simplifier pass reusing a persistent `RecGraph` call-graph cache.
@@ -10208,9 +10359,15 @@ fn pass_cached(
     if only.is_empty() {
         return;
     }
+    if std::env::var_os("HSC_NO_ETA").is_none() {
+        let eta_changed = eta_expand(binds, Some(only), rules);
+        if !eta_changed.is_empty() {
+            rec_graph.mark_dirty(eta_changed.iter());
+        }
+    }
     let empty_global = HashMap::default();
     let empty_local = HashMap::default();
-    let rec = rec_graph.refresh(binds, &rules.inlines).clone();
+    let _ = rec_graph.refresh(binds, &rules.inlines);
     pass_with_whnf(
         binds,
         phase,
@@ -10219,9 +10376,10 @@ fn pass_cached(
         Some(only),
         &empty_global,
         &empty_local,
-        true,
         false,
-        Some(rec),
+        false,
+        Some(&rec_graph.recursive),
+        Some(&rec_graph.bottom_fns),
     );
     rec_graph.mark_dirty(only.iter());
 }
@@ -10237,7 +10395,19 @@ fn pass_full(
 ) {
     let empty_global = HashMap::default();
     let empty_local = HashMap::default();
-    pass_with_whnf(binds, phase, rules, strict_cons, None, &empty_global, &empty_local, true, whole_program, None);
+    pass_with_whnf(
+        binds,
+        phase,
+        rules,
+        strict_cons,
+        None,
+        &empty_global,
+        &empty_local,
+        true,
+        whole_program,
+        None,
+        None,
+    );
 }
 
 fn cheap_arity_of_body(body: &Core) -> usize {
@@ -10437,6 +10607,8 @@ struct LazyPassEnv<'a> {
     phase: u32,
     tune: Tuning,
     tmpl_fresh_base: u64,
+    precomputed_recursive: Option<&'a HashSet<String>>,
+    precomputed_bottom_fns: Option<&'a HashMap<String, usize>>,
     recursive: std::sync::OnceLock<HashSet<String>>,
     rec_cache: std::sync::RwLock<HashMap<usize, bool>>,
     callees_cache: std::sync::RwLock<HashMap<usize, Vec<usize>>>,
@@ -10451,7 +10623,11 @@ impl<'a> LazyPassEnv<'a> {
         self.only_orig.get(&idx).unwrap_or(&self.binds[idx].body)
     }
 
+    #[inline]
     fn bottom_arity_of(&self, v: &str) -> Option<usize> {
+        if let Some(bf) = self.precomputed_bottom_fns {
+            return bf.get(v).copied();
+        }
         let &idx = self.index.get(v)?;
         let mut incomplete = false;
         self.bottom_arity_idx(idx, 8, &[], &mut incomplete)
@@ -10535,6 +10711,9 @@ impl<'a> LazyPassEnv<'a> {
     }
 
     fn is_recursive(&self, name: &str) -> bool {
+        if let Some(rec) = self.precomputed_recursive {
+            return rec.contains(name);
+        }
         if let Some(rec) = self.recursive.get() {
             return rec.contains(name);
         }
@@ -10547,11 +10726,18 @@ impl<'a> LazyPassEnv<'a> {
         let step_limit = (self.binds.len() / 2).max(64);
         if self.dfs_steps.load(std::sync::atomic::Ordering::Relaxed) > step_limit {
             let rec = self.recursive.get_or_init(|| {
-                let bottoms = compute_bottom_fns_with(self.binds, |i| self.orig_body(i));
+                let computed;
+                let bottoms = match self.precomputed_bottom_fns {
+                    Some(bf) => bf,
+                    None => {
+                        computed = compute_bottom_fns_with(self.binds, |i| self.orig_body(i));
+                        &computed
+                    }
+                };
                 recursive_globals_with_bottom_and_inlines(
                     self.binds,
                     |i| self.orig_body(i),
-                    &bottoms,
+                    bottoms,
                     Some(&self.rules.inlines),
                 )
             });
@@ -10570,11 +10756,18 @@ impl<'a> LazyPassEnv<'a> {
             let steps = self.dfs_steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if steps > step_limit * 2 {
                 let rec = self.recursive.get_or_init(|| {
-                    let bottoms = compute_bottom_fns_with(self.binds, |i| self.orig_body(i));
+                    let computed;
+                    let bottoms = match self.precomputed_bottom_fns {
+                        Some(bf) => bf,
+                        None => {
+                            computed = compute_bottom_fns_with(self.binds, |i| self.orig_body(i));
+                            &computed
+                        }
+                    };
                     recursive_globals_with_bottom_and_inlines(
                         self.binds,
                         |i| self.orig_body(i),
-                        &bottoms,
+                        bottoms,
                         Some(&self.rules.inlines),
                     )
                 });
@@ -10622,8 +10815,7 @@ impl<'a> LazyPassEnv<'a> {
             return;
         }
         let entry = self.index.get(name).and_then(|&idx| {
-            let mut incomplete = false;
-            if self.bottom_arity_idx(idx, 8, &[], &mut incomplete).is_some() {
+            if self.bottom_arity_of(name).is_some() {
                 return None;
             }
             let b = &self.binds[idx];
@@ -10678,6 +10870,7 @@ impl<'a> GlobalEnv<'a> {
         }
     }
 
+    #[inline]
     fn bottom_arity(&self, v: &str) -> Option<usize> {
         match self {
             GlobalEnv::Eager(e) => e.bottom_fns.get(v).copied(),
@@ -10954,16 +11147,24 @@ fn pass_with_whnf(
     local_whnf_by_bind: &HashMap<String, HashMap<String, Vec<bool>>>,
     run_eta: bool,
     single_use_globals: bool,
-    precomputed_recursive: Option<HashSet<String>>,
+    precomputed_recursive: Option<&HashSet<String>>,
+    precomputed_bottom_fns: Option<&HashMap<String, usize>>,
 ) {
     if only.is_some_and(|o| o.is_empty()) {
         return;
     }
     let prog = std::env::var_os("HSC_PROGRESS").is_some();
     let mut pt0 = std::time::Instant::now();
-    if run_eta && std::env::var_os("HSC_NO_ETA").is_none() {
-        let _ = eta_expand(binds, only, rules);
-    }
+    let eta_changed = if run_eta && std::env::var_os("HSC_NO_ETA").is_none() {
+        eta_expand(binds, only, rules)
+    } else {
+        HashSet::default()
+    };
+    let precomputed_bottom_fns = if eta_changed.is_empty() {
+        precomputed_bottom_fns
+    } else {
+        None
+    };
     if prog && only.is_none() {
         eprintln!("    pass(p={phase}) eta_expand: {:.3}s", pt0.elapsed().as_secs_f64());
         pt0 = std::time::Instant::now();
@@ -10994,10 +11195,6 @@ fn pass_with_whnf(
         let tmpl_fresh_base = fresh;
         fresh += (binds.len() as u64) * LazyPassEnv::TMPL_FRESH_STRIDE;
         let index: HashMap<&str, usize> = binds.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
-        let recursive_cell = match precomputed_recursive {
-            Some(rec) => std::sync::OnceLock::from(rec),
-            None => std::sync::OnceLock::new(),
-        };
         let env = GlobalEnv::Lazy(LazyPassEnv {
             binds,
             index,
@@ -11006,7 +11203,9 @@ fn pass_with_whnf(
             phase,
             tune,
             tmpl_fresh_base,
-            recursive: recursive_cell,
+            precomputed_recursive,
+            precomputed_bottom_fns,
+            recursive: std::sync::OnceLock::new(),
             rec_cache: std::sync::RwLock::new(HashMap::default()),
             callees_cache: std::sync::RwLock::new(HashMap::default()),
             bottom_cache: std::sync::RwLock::new(HashMap::default()),
@@ -11280,9 +11479,19 @@ fn pass_with_whnf(
     let bottom_fns = compute_bottom_fns(binds);
     // Globals on a cycle of calls (through other globals too): the interesting-argument
     // trigger below never fires for them, or inlining unrolls the cycle (`ping`/`pong`).
-    let recursive = precomputed_recursive.unwrap_or_else(|| {
-        recursive_globals_with_bottom_and_inlines(binds, |i| &binds[i].body, &bottom_fns, Some(&rules.inlines))
-    });
+    let computed_recursive;
+    let recursive = match precomputed_recursive {
+        Some(r) => r,
+        None => {
+            computed_recursive = recursive_globals_with_bottom_and_inlines(
+                binds,
+                |i| &binds[i].body,
+                &bottom_fns,
+                Some(&rules.inlines),
+            );
+            &computed_recursive
+        }
+    };
     let tmpl_fresh_base = fresh;
     let tmpl_chunks = crate::pool::par_map_chunks(binds, 32, 64, |base_idx, chunk| {
         let mut local_templates: Vec<(String, (usize, Core, Option<Trigger>))> = Vec::new();
@@ -11542,7 +11751,7 @@ struct Simp<'a> {
     tune: Tuning,
 }
 
-type SavedPrimFacts = (Vec<(String, String)>, Vec<String>, Vec<(String, Lit)>);
+type SavedPrimFacts = Option<Box<(Vec<(String, String)>, Vec<String>, Vec<(String, Lit)>)>>;
 
 impl Simp<'_> {
     fn ok_for_spec(&self, e: &Core) -> bool {
@@ -11557,11 +11766,21 @@ impl Simp<'_> {
         self.in_app_head = prev_head;
     }
 
+    #[inline]
     fn has_prim_facts(&self) -> bool {
         !self.chr_src.is_empty() || !self.word8_vars.is_empty() || !self.local_lits.is_empty()
     }
 
+    #[inline]
     fn shadow_prim_facts(&mut self, names: &[&str]) -> SavedPrimFacts {
+        if !self.has_prim_facts() {
+            return None;
+        }
+        self.shadow_prim_facts_slow(names)
+    }
+
+    #[inline(never)]
+    fn shadow_prim_facts_slow(&mut self, names: &[&str]) -> SavedPrimFacts {
         let mut saved_chr = Vec::new();
         if !self.chr_src.is_empty() {
             let keys: Vec<String> = self
@@ -11592,11 +11811,23 @@ impl Simp<'_> {
                 }
             }
         }
-        (saved_chr, saved_w8, saved_lits)
+        if saved_chr.is_empty() && saved_w8.is_empty() && saved_lits.is_empty() {
+            None
+        } else {
+            Some(Box::new((saved_chr, saved_w8, saved_lits)))
+        }
     }
 
+    #[inline]
     fn restore_prim_facts(&mut self, saved: SavedPrimFacts) {
-        let (saved_chr, saved_w8, saved_lits) = saved;
+        if let Some(boxed) = saved {
+            self.restore_prim_facts_slow(boxed);
+        }
+    }
+
+    #[inline(never)]
+    fn restore_prim_facts_slow(&mut self, saved: Box<(Vec<(String, String)>, Vec<String>, Vec<(String, Lit)>)>) {
+        let (saved_chr, saved_w8, saved_lits) = *saved;
         for (k, v) in saved_chr {
             self.chr_src.insert(k, v);
         }
@@ -11652,7 +11883,6 @@ impl Simp<'_> {
         }
     }
 
-    #[inline(never)]
     fn expr_var(&mut self, c: &mut Core) -> bool {
         let Core::Var(v) = c else { unreachable!() };
         if let Some(e) = self.pending.remove(v.as_str()) {
@@ -11677,8 +11907,12 @@ impl Simp<'_> {
 
     #[inline(never)]
     fn expr_app(&mut self, c: &mut Core) -> bool {
-        let cold = is_bottom_expr_with(c, self.env);
-        let pap_non_eval = !self.eval_pos && {
+        let cold = !self.in_app_head && is_bottom_expr_with(c, self.env);
+        let pap_non_eval = if self.eval_pos {
+            false
+        } else if self.in_app_head {
+            true
+        } else {
             let mut n = 0usize;
             let mut h = &*c;
             while let Core::App(g, _) = h {
@@ -11722,7 +11956,6 @@ impl Simp<'_> {
         false
     }
 
-    #[inline(never)]
     fn expr_lam(&mut self, c: &mut Core) {
         let Core::Lam(x, b) = c else { unreachable!() };
         self.lam_depth += 1;
@@ -12003,7 +12236,7 @@ impl Simp<'_> {
             }
         }
         let saved_let_prim = if !self.has_prim_facts() {
-            (Vec::new(), Vec::new(), Vec::new())
+            None
         } else {
             let group_names: Vec<&str> = group.iter().map(|s| s.as_str()).collect();
             self.shadow_prim_facts(&group_names)
@@ -12132,19 +12365,61 @@ impl Simp<'_> {
 
     #[inline(never)]
     fn try_collapse_identical_branch_case(&self, c: &mut Core) -> bool {
+        fn cores_eq_bounded(a: &Core, b: &Core, rem: &mut usize) -> bool {
+            if *rem == 0 {
+                return false;
+            }
+            *rem -= 1;
+            match (a, b) {
+                (Core::Var(x), Core::Var(y)) => x == y,
+                (Core::Lit(x), Core::Lit(y)) => x == y,
+                (Core::Fail(x), Core::Fail(y)) => x == y,
+                (Core::App(f1, a1), Core::App(f2, a2)) => {
+                    cores_eq_bounded(f1, f2, rem) && cores_eq_bounded(a1, a2, rem)
+                }
+                (Core::Lam(x1, b1), Core::Lam(x2, b2)) => x1 == x2 && cores_eq_bounded(b1, b2, rem),
+                (Core::Let(bs1, b1), Core::Let(bs2, b2)) => {
+                    bs1.len() == bs2.len()
+                        && bs1.iter().zip(bs2.iter()).all(|((n1, r1), (n2, r2))| {
+                            n1 == n2 && cores_eq_bounded(r1, r2, rem)
+                        })
+                        && cores_eq_bounded(b1, b2, rem)
+                }
+                (Core::Case(s1, b1, alts1), Core::Case(s2, b2, alts2)) => {
+                    b1 == b2
+                        && alts1.len() == alts2.len()
+                        && cores_eq_bounded(s1, s2, rem)
+                        && alts1.iter().zip(alts2.iter()).all(|(x, y)| match (x, y) {
+                            (Alt::Con(k1, vs1, e1), Alt::Con(k2, vs2, e2)) => {
+                                k1 == k2 && vs1 == vs2 && cores_eq_bounded(e1, e2, rem)
+                            }
+                            (Alt::Lit(l1, e1), Alt::Lit(l2, e2)) => l1 == l2 && cores_eq_bounded(e1, e2, rem),
+                            (Alt::Default(e1), Alt::Default(e2)) => cores_eq_bounded(e1, e2, rem),
+                            _ => false,
+                        })
+                }
+                (Core::Con(k1, xs1), Core::Con(k2, xs2)) | (Core::Prim(k1, xs1), Core::Prim(k2, xs2)) => {
+                    k1 == k2
+                        && xs1.len() == xs2.len()
+                        && xs1.iter().zip(xs2.iter()).all(|(x, y)| cores_eq_bounded(x, y, rem))
+                }
+                _ => false,
+            }
+        }
         let Core::Case(s, binder, alts) = &*c else { return false };
-        if alts.len() < 2 || !self.ok_for_spec(s) {
+        if alts.len() < 2 {
             return false;
         }
         let (Alt::Con(_, _, first_body) | Alt::Lit(_, first_body) | Alt::Default(first_body)) = &alts[0];
-        if size(first_body, 65) > 64 {
-            return false;
-        }
         for a in &alts[1..] {
             let (Alt::Con(_, _, body) | Alt::Lit(_, body) | Alt::Default(body)) = a;
-            if body != first_body {
+            let mut rem = 64usize;
+            if !cores_eq_bounded(first_body, body, &mut rem) {
                 return false;
             }
+        }
+        if !self.ok_for_spec(s) {
+            return false;
         }
         let body_mentions_binder = mentions(first_body, binder);
         for a in alts.iter() {
@@ -12423,7 +12698,7 @@ impl Simp<'_> {
             }
         }
         let saved_alt_prim = if !self.has_prim_facts() || vars.is_empty() {
-            (Vec::new(), Vec::new(), Vec::new())
+            None
         } else {
             let var_refs: Vec<&str> = vars.iter().map(|v| v.as_str()).collect();
             self.shadow_prim_facts(&var_refs)
@@ -12601,7 +12876,13 @@ impl Simp<'_> {
         // whenever `u` occurs solely as that strict application head. Application always
         // forces its head to WHNF first, so evaluation order, termination, and work sharing
         // are identical, while exposing saturated calls for eta/call-arity expansion.
-        if self.try_collapse_sole_app_head_case(c) {
+        if matches!(
+            &*c,
+            Core::Case(s, _, alts)
+                if matches!(&**s, Core::App(..) | Core::Var(_))
+                    && matches!(&alts[..], [Alt::Default(Core::App(..) | Core::Case(..))])
+        ) && self.try_collapse_sole_app_head_case(c)
+        {
             self.changed = true;
             return true;
         }
@@ -12640,7 +12921,9 @@ impl Simp<'_> {
         // branches into multiple alternatives whose bodies are all identical and
         // independent of the binder/pattern vars, drop the redundant test (e.g.
         // `case (a ==## b) of 1# -> jp; _ -> jp` after `compare` fusion).
-        if self.try_collapse_identical_branch_case(c) {
+        if matches!(&*c, Core::Case(_, _, alts) if alts.len() >= 2)
+            && self.try_collapse_identical_branch_case(c)
+        {
             self.changed = true;
             return true;
         }
@@ -12655,13 +12938,24 @@ impl Simp<'_> {
         // scrutinizes `binder` against `Con`, rewrite the default alternative to
         // `Con f1..fk -> body` so `local_known[binder]` reduces inner matches and
         // case-of-case eliminates the constructor allocation.
-        if self.try_uniform_unpack_case(c) {
+        if matches!(
+            &*c,
+            Core::Case(s, binder, alts)
+                if matches!(&**s, Core::Case(..))
+                    && matches!(&alts[..], [Alt::Default(_)])
+                    && !binder.is_empty()
+                    && binder != "_"
+        ) && self.try_uniform_unpack_case(c)
+        {
             self.changed = true;
             return true;
         }
         // Case of a case with several alternatives, the outer one small with a single
         // default alternative: a copy of it at each result of the inner one.
-        if self.push_small_case(c) {
+        if self.budget > 0
+            && matches!(&*c, Core::Case(s, _, _) if matches!(&**s, Core::Case(..)))
+            && self.push_small_case(c)
+        {
             self.changed = true;
             return true;
         }
@@ -12678,7 +12972,11 @@ impl Simp<'_> {
         // `case quotRemInt# a b of (q, r) -> body` (when the tuple binder is unused)
         // decomposes into inline `quotInt#` and `a -# (q *# b)` so `q` and `r` stay raw
         // in registers and constant divisors (like `10` in `Show`) use magic multiplication.
-        if self.try_decompose_quot_rem_case(c) {
+        if matches!(
+            &*c,
+            Core::Case(s, _, _) if matches!(&**s, Core::Prim(p, args) if p == "quotRemInt#" && args.len() == 2)
+        ) && self.try_decompose_quot_rem_case(c)
+        {
             self.changed = true;
             return true;
         }
@@ -12813,21 +13111,31 @@ impl Simp<'_> {
         // Exhaustive multi-alternative case whose arms all return the same atom (not bound
         // by any pattern): collapse to a single default arm so dead/evaluated scrutinees
         // disappear (e.g. after pushing `integerToInt` into `integerFromWord#`).
-        if self.try_collapse_same_atom_case(c) {
+        if matches!(&*c, Core::Case(_, _, alts) if alts.len() > 1)
+            && self.try_collapse_same_atom_case(c)
+        {
             self.changed = true;
             return true;
         }
         // `case v as b of _ -> body` is redundant when `body` immediately forces `v` (or
         // `b`) before any other demand (e.g. from `I#`/`C#` pattern matching wrapping a
         // strict primitive such as `(I# x) == (I# y) = tagToEnum# (x ==# y)`).
-        if self.try_drop_redundant_forced_case(c) {
+        if matches!(&*c, Core::Case(s, _, alts) if matches!(&**s, Core::Var(_)) && matches!(&alts[..], [Alt::Default(_)]))
+            && self.try_drop_redundant_forced_case(c)
+        {
             self.changed = true;
             return false;
         }
         // `case <plusAddr# base off> as u of _ -> body` where `u` is only used as the
         // base address of byte-stride `OffAddr#` / `plusAddr#` primops: fold `base` and
         // `off` directly into those ops so no heap `ADDR` cell is allocated.
-        if fold_plus_addr_case(c, &self.evaluated) {
+        if matches!(
+            &*c,
+            Core::Case(s, _, alts)
+                if matches!(&alts[..], [Alt::Default(_)])
+                    && matches!(&**s, Core::Prim(p, args) if p == "plusAddr#" && args.len() == 2)
+        ) && fold_plus_addr_case(c, &self.evaluated)
+        {
             self.changed = true;
             return true;
         }
@@ -13957,43 +14265,6 @@ impl Simp<'_> {
             return false;
         }
         let Core::Case(..) = s.as_ref() else { return false };
-        let mut has_nontrivial_alt = false;
-        for a in alts.iter() {
-            let (vars, body): (&[String], &Core) = match a {
-                Alt::Con(_, xs, body) => {
-                    if xs.len() > 6 {
-                        return false;
-                    }
-                    (xs, body)
-                }
-                Alt::Lit(_, body) | Alt::Default(body) => (&[], body),
-            };
-            if matches!(body, Core::Lam(..))
-                || one_shot_lambda(body).is_some()
-                || matches!(body, Core::Let(bs, _) if bs.iter().any(|(n, _)| n.starts_with("jp~")))
-            {
-                return false;
-            }
-            // Never lift huge continuations (e.g. long `if-else` cascades like `errnoToIOError`)
-            // into deeply nested 0-arity `let jp~` towers, and check this before `mentions` walks.
-            if size(body, 161) > 160 {
-                return false;
-            }
-            if !vars.iter().any(|v| v == b) && mentions(body, b) {
-                return false;
-            }
-            if !self.pending.is_empty() && self.mentions_any_pending(body) {
-                return false;
-            }
-            if !is_bottom_expr_with(body, self.env)
-                && hot_size_with(body, 9, &|v| self.env.bottom_arity(v)) > 8
-            {
-                has_nontrivial_alt = true;
-            }
-        }
-        if !has_nontrivial_alt {
-            return false;
-        }
 
         fn match_outer_leaf(
             alts: &[Alt],
@@ -14096,6 +14367,44 @@ impl Simp<'_> {
         let mut matched_leaves = 0usize;
         count_inner_leaves(s, alts, self.env, &self.local_known, 0, &mut total_leaves, &mut matched_leaves);
         if total_leaves < 2 || total_leaves > 16 || matched_leaves == 0 {
+            return false;
+        }
+
+        let mut has_nontrivial_alt = false;
+        for a in alts.iter() {
+            let (vars, body): (&[String], &Core) = match a {
+                Alt::Con(_, xs, body) => {
+                    if xs.len() > 6 {
+                        return false;
+                    }
+                    (xs, body)
+                }
+                Alt::Lit(_, body) | Alt::Default(body) => (&[], body),
+            };
+            if matches!(body, Core::Lam(..))
+                || one_shot_lambda(body).is_some()
+                || matches!(body, Core::Let(bs, _) if bs.iter().any(|(n, _)| n.starts_with("jp~")))
+            {
+                return false;
+            }
+            // Never lift huge continuations (e.g. long `if-else` cascades like `errnoToIOError`)
+            // into deeply nested 0-arity `let jp~` towers, and check this before `mentions` walks.
+            if size(body, 161) > 160 {
+                return false;
+            }
+            if !vars.iter().any(|v| v == b) && mentions(body, b) {
+                return false;
+            }
+            if !self.pending.is_empty() && self.mentions_any_pending(body) {
+                return false;
+            }
+            if !is_bottom_expr_with(body, self.env)
+                && hot_size_with(body, 9, &|v| self.env.bottom_arity(v)) > 8
+            {
+                has_nontrivial_alt = true;
+            }
+        }
+        if !has_nontrivial_alt {
             return false;
         }
 
@@ -18626,84 +18935,100 @@ fn occurrences<'a>(
     depth: &mut HashMap<&'a str, (i32, bool, bool)>,
     occ: &mut HashMap<&'a str, Occ>,
 ) {
-    match c {
-        Core::Var(v) => {
-            if let Some(&(d, in_own_rhs, in_group_rhs)) = depth.get(v.as_str()) {
-                let o = occ.entry(v.as_str()).or_default();
-                o.count += 1;
-                if !in_group_rhs {
-                    o.ext_count += 1;
+    fn go<'a>(
+        c: &'a Core,
+        lam: i32,
+        let_at_lam: bool,
+        depth: &mut HashMap<&'a str, (i32, bool, bool)>,
+        occ: &mut HashMap<&'a str, Occ>,
+    ) {
+        match c {
+            Core::Var(v) => {
+                if let Some(&(d, in_own_rhs, in_group_rhs)) = depth.get(v.as_str()) {
+                    let o = occ.entry(v.as_str()).or_default();
+                    o.count += 1;
+                    if !in_group_rhs {
+                        o.ext_count += 1;
+                    }
+                    o.under_lambda |= lam > d;
+                    o.recursive |= in_own_rhs;
                 }
-                o.under_lambda |= lam > d;
-                o.recursive |= in_own_rhs;
             }
-        }
-        Core::Lit(_) | Core::Fail(_) => {}
-        Core::App(f, a) => {
-            occurrences(f, lam, depth, occ);
-            occurrences(a, lam, depth, occ);
-        }
-        Core::Lam(_, b) => occurrences(b, lam + 1, depth, occ),
-        Core::Let(bindings, body) => {
-            // A single non-recursive lambda binding called exclusively in saturated tail position
-            // of `body` (never under a lambda, in a scrutinee, in a let RHS, or as an argument) is
-            // entered at most once per evaluation of `body`. Walking its body at the enclosing
-            // `lam` depth allows outer single-use lets (e.g. `Ptr`/`Addr#` bindings) to inline
-            // directly into the join point instead of allocating thunks.
-            let nonrec_join_arity = if bindings.len() == 1 {
-                let (jn, jrhs) = &bindings[0];
-                let (arity, _) = lambdas(jrhs);
-                if arity > 0 && !mentions(jrhs, jn) && is_nonrec_join_point(jn, arity, body) {
-                    Some(arity)
+            Core::Lit(_) | Core::Fail(_) => {}
+            Core::App(f, a) => {
+                go(f, lam, let_at_lam, depth, occ);
+                go(a, lam, let_at_lam, depth, occ);
+            }
+            Core::Lam(_, b) => go(b, lam + 1, false, depth, occ),
+            Core::Let(bindings, body) => {
+                // A single non-recursive lambda binding called exclusively in saturated tail position
+                // of `body` (never under a lambda, in a scrutinee, in a let RHS, or as an argument) is
+                // entered at most once per evaluation of `body`. Walking its body at the enclosing
+                // `lam` depth allows outer single-use lets (e.g. `Ptr`/`Addr#` bindings) to inline
+                // directly into the join point instead of allocating thunks.
+                // When `!let_at_lam`, every enclosing let in `depth` already has `d < lam`, so walking
+                // `jinner` at `lam` vs `lam + arity` yields identical `under_lambda` bits.
+                let nonrec_join_arity = if let_at_lam && bindings.len() == 1 {
+                    let (jn, jrhs) = &bindings[0];
+                    let (arity, _) = lambdas(jrhs);
+                    if arity > 0 && !mentions(jrhs, jn) && is_nonrec_join_point(jn, arity, body) {
+                        Some(arity)
+                    } else {
+                        None
+                    }
                 } else {
                     None
-                }
-            } else {
-                None
-            };
-            for (name, _) in bindings {
-                depth.insert(name.as_str(), (lam, false, true));
-                occ.entry(name.as_str()).or_default();
-            }
-            for (name, rhs) in bindings {
-                depth.insert(name.as_str(), (lam, true, true));
-                if nonrec_join_arity.is_some() {
-                    let (_, jinner) = lambdas(rhs);
-                    occurrences(jinner, lam, depth, occ);
-                } else {
-                    occurrences(rhs, lam, depth, occ);
-                }
-                depth.insert(name.as_str(), (lam, false, true));
-            }
-            for (name, _) in bindings {
-                depth.insert(name.as_str(), (lam, false, false));
-            }
-            occurrences(body, lam, depth, occ);
-            // If no binder in this Let group is referenced anywhere in `body`, the entire group
-            // (including self-recursive or mutually recursive bindings) is unreachable and dead.
-            if bindings.iter().all(|(name, _)| occ.get(name.as_str()).is_none_or(|o| o.ext_count == 0)) {
+                };
                 for (name, _) in bindings {
-                    if let Some(o) = occ.get_mut(name.as_str()) {
-                        o.count = 0;
+                    depth.insert(name.as_str(), (lam, false, true));
+                    occ.entry(name.as_str()).or_default();
+                }
+                let inner_let_at_lam = let_at_lam || !bindings.is_empty();
+                for (name, rhs) in bindings {
+                    depth.insert(name.as_str(), (lam, true, true));
+                    if nonrec_join_arity.is_some() {
+                        let (_, jinner) = lambdas(rhs);
+                        go(jinner, lam, let_at_lam, depth, occ);
+                    } else {
+                        go(rhs, lam, inner_let_at_lam, depth, occ);
+                    }
+                    depth.insert(name.as_str(), (lam, false, true));
+                }
+                for (name, _) in bindings {
+                    depth.insert(name.as_str(), (lam, false, false));
+                }
+                go(body, lam, inner_let_at_lam, depth, occ);
+                // If no binder in this Let group is referenced anywhere in `body`, the entire group
+                // (including self-recursive or mutually recursive bindings) is unreachable and dead.
+                if bindings.iter().all(|(name, _)| occ.get(name.as_str()).is_none_or(|o| o.ext_count == 0)) {
+                    for (name, _) in bindings {
+                        if let Some(o) = occ.get_mut(name.as_str()) {
+                            o.count = 0;
+                        }
                     }
                 }
             }
-        }
-        Core::Case(s, _, alts) => {
-            if let Core::Var(v) = &**s {
-                if alts.iter().any(|a| matches!(a, Alt::Con(..))) && depth.contains_key(v.as_str()) {
-                    occ.entry(v.as_str()).or_default().scrutinised = true;
+            Core::Case(s, _, alts) => {
+                if let Core::Var(v) = &**s {
+                    if alts.iter().any(|a| matches!(a, Alt::Con(..))) && depth.contains_key(v.as_str()) {
+                        occ.entry(v.as_str()).or_default().scrutinised = true;
+                    }
+                }
+                go(s, lam, let_at_lam, depth, occ);
+                for a in alts {
+                    match a {
+                        Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => {
+                            go(b, lam, let_at_lam, depth, occ);
+                        }
+                    }
                 }
             }
-            occurrences(s, lam, depth, occ);
-            for a in alts {
-                match a {
-                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => occurrences(b, lam, depth, occ),
-                }
+            Core::Con(_, args) | Core::Prim(_, args) => {
+                args.iter().for_each(|a| go(a, lam, let_at_lam, depth, occ));
             }
         }
-        Core::Con(_, args) | Core::Prim(_, args) => args.iter().for_each(|a| occurrences(a, lam, depth, occ)),
     }
+    go(c, lam, false, depth, occ);
 }
 
 /// Strictness of global functions, and calls by value: a parameter is strict when every
@@ -22828,70 +23153,115 @@ fn is_forced_total(e: &Core, target: &str) -> bool {
 }
 
 /// Whether `f` is a compiler-generated pattern-match failure function (`patError`, etc.).
+#[inline]
 fn is_pat_error_call(f: &str) -> bool {
-    let Some((mod_name, base)) = f.rsplit_once('.') else { return false };
+    let base = match f.as_bytes().first().copied() {
+        Some(b'G') => f
+            .strip_prefix("GHC.Internal.Control.Exception.Base.")
+            .or_else(|| f.strip_prefix("GHC.Control.Exception.Base.")),
+        Some(b'C') => f.strip_prefix("Control.Exception.Base."),
+        _ => None,
+    };
     matches!(
-        mod_name,
-        "GHC.Internal.Control.Exception.Base"
-            | "Control.Exception.Base"
-            | "GHC.Control.Exception.Base"
-    ) && matches!(
         base,
-        "patError"
-            | "irrefutPatError"
-            | "nonExhaustiveGuardsError"
-            | "recSelError"
-            | "recConError"
-            | "recUpdError"
+        Some(
+            "patError"
+                | "irrefutPatError"
+                | "nonExhaustiveGuardsError"
+                | "recSelError"
+                | "recConError"
+                | "recUpdError"
+        )
     )
 }
 
 /// Minimum argument count at which calling `f` unconditionally diverges (error/pattern-failure),
 /// or `None` if `f` is not a known diverging error function.
+#[inline]
 pub(crate) fn diverging_error_arity(f: &str) -> Option<usize> {
-    if is_pat_error_call(f) {
-        return Some(1);
-    }
-    let (mod_name, base) = f.rsplit_once('.')?;
-    match (mod_name, base) {
-        ("GHC.Internal.Err" | "GHC.Err" | "Prelude", "error") => Some(2),
-        ("GHC.Internal.Err" | "GHC.Err" | "Prelude", "errorWithoutStackTrace" | "undefined") => {
-            Some(1)
+    match f.as_bytes().first().copied() {
+        Some(b'G') => {
+            let rest = f.strip_prefix("GHC.")?;
+            let rest = rest.strip_prefix("Internal.").unwrap_or(rest);
+            match rest.as_bytes().first().copied() {
+                Some(b'E') => match rest.strip_prefix("Err.")? {
+                    "error" => Some(2),
+                    "errorWithoutStackTrace" | "undefined" => Some(1),
+                    "absentErr" => Some(0),
+                    _ => None,
+                },
+                Some(b'C') => match rest.strip_prefix("Control.Exception.Base.")? {
+                    "patError"
+                    | "irrefutPatError"
+                    | "nonExhaustiveGuardsError"
+                    | "recSelError"
+                    | "recConError"
+                    | "recUpdError"
+                    | "noMethodBindingError"
+                    | "absentError"
+                    | "typeError" => Some(1),
+                    _ => None,
+                },
+                Some(b'I') => match rest.strip_prefix("Ix.")? {
+                    "indexError" => Some(4),
+                    _ => None,
+                },
+                Some(b'P') => {
+                    // Only `GHC.Prim.raise#` and `GHC.Prim.Panic.absentError` (not `GHC.Internal.Prim.*`).
+                    if f.len() == rest.len() + 4 {
+                        match rest.strip_prefix("Prim.")? {
+                            "raise#" | "Panic.absentError" => Some(1),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
         }
-        ("GHC.Internal.Err" | "GHC.Err", "absentErr") => Some(0),
-        (
-            "GHC.Internal.Control.Exception.Base"
-            | "Control.Exception.Base"
-            | "GHC.Control.Exception.Base",
-            "noMethodBindingError" | "absentError" | "typeError",
-        ) => Some(1),
-        ("GHC.Prim.Panic", "absentError") => Some(1),
-        ("GHC.Internal.Ix" | "GHC.Ix", "indexError") => Some(4),
-        ("GHC.Prim", "raise#") => Some(1),
+        Some(b'C') => match f.strip_prefix("Control.Exception.Base.")? {
+            "patError"
+            | "irrefutPatError"
+            | "nonExhaustiveGuardsError"
+            | "recSelError"
+            | "recConError"
+            | "recUpdError"
+            | "noMethodBindingError"
+            | "absentError"
+            | "typeError" => Some(1),
+            _ => None,
+        },
+        Some(b'P') => match f.strip_prefix("Prelude.")? {
+            "error" => Some(2),
+            "errorWithoutStackTrace" | "undefined" => Some(1),
+            _ => None,
+        },
         _ => None,
     }
 }
 
 /// Whether `f` applied to `nargs` arguments is a saturated call to a diverging error function.
+#[inline]
 fn is_diverging_error_call(f: &str, nargs: usize) -> bool {
     diverging_error_arity(f).is_some_and(|min| nargs >= min)
 }
 
 /// Whether `name` is a cold exception/backtrace helper that should not be inlined into hot code.
+#[inline]
 fn is_cold_error_fn(name: &str) -> bool {
-    let Some((mod_name, base)) = name.rsplit_once('.') else { return false };
+    if name.as_bytes().first() != Some(&b'G') {
+        return false;
+    }
+    let Some(rest) = name.strip_prefix("GHC.") else { return false };
+    let rest = rest.strip_prefix("Internal.").unwrap_or(rest);
     matches!(
-        (mod_name, base),
-        (
-            "GHC.Internal.Exception" | "GHC.Exception",
-            "errorCallWithCallStackException" | "errorCallException"
-        ) | (
-            "GHC.Internal.Exception.Backtrace" | "GHC.Exception.Backtrace",
-            "collectBacktraces" | "collectBacktraces'"
-        ) | (
-            "GHC.Internal.Exception.Type" | "GHC.Exception.Type",
-            "toExceptionWithBacktrace"
-        )
+        rest,
+        "Exception.errorCallWithCallStackException"
+            | "Exception.errorCallException"
+            | "Exception.Backtrace.collectBacktraces"
+            | "Exception.Backtrace.collectBacktraces'"
+            | "Exception.Type.toExceptionWithBacktrace"
     )
 }
 
