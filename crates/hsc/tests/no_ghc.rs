@@ -9,9 +9,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const HSC: &str = env!("CARGO_BIN_EXE_hsc");
-const HSC_PKG: &str = env!("CARGO_BIN_EXE_hsc-pkg");
-const HSC_HSC2HS: &str = env!("CARGO_BIN_EXE_hsc-hsc2hs");
+/// The compiler, with its runtime beside it (`cargo test` alone does not put it there).
+fn hsc() -> &'static Path {
+    &hsc_testkit::toolchain().hsc
+}
+
+fn hsc_pkg() -> &'static Path {
+    &hsc_testkit::toolchain().hsc_pkg
+}
+
+fn hsc2hs() -> &'static Path {
+    &hsc_testkit::toolchain().hsc2hs
+}
 
 const GHC_TOOL_NAMES: &[&str] = &[
     "ghc", "ghc-pkg", "ghci", "runghc", "runhaskell", "hsc2hs", "ghcup", "haddock", "hp2ps", "hpc",
@@ -129,22 +138,22 @@ fn info_and_pkg_db_have_no_ghc_paths() {
     let expected_libs = repo_root().join("libs");
     let expected_db = expected_libs.join("package.conf.d");
 
-    let libdir = cmd_without_ghc(HSC, &path).arg("--print-libdir").output().expect("hsc --print-libdir");
+    let libdir = cmd_without_ghc(hsc(), &path).arg("--print-libdir").output().expect("hsc --print-libdir");
     assert!(libdir.status.success(), "stderr: {}", String::from_utf8_lossy(&libdir.stderr));
     assert_eq!(PathBuf::from(String::from_utf8_lossy(&libdir.stdout).trim()), expected_libs);
 
-    let db = cmd_without_ghc(HSC, &path).arg("--print-global-package-db").output().expect("hsc --print-global-package-db");
+    let db = cmd_without_ghc(hsc(), &path).arg("--print-global-package-db").output().expect("hsc --print-global-package-db");
     assert!(db.status.success(), "stderr: {}", String::from_utf8_lossy(&db.stderr));
     assert_eq!(PathBuf::from(String::from_utf8_lossy(&db.stdout).trim()), expected_db);
 
-    let info = cmd_without_ghc(HSC, &path).arg("--info").output().expect("hsc --info");
+    let info = cmd_without_ghc(hsc(), &path).arg("--info").output().expect("hsc --info");
     assert!(info.status.success(), "stderr: {}", String::from_utf8_lossy(&info.stderr));
     let info_text = String::from_utf8_lossy(&info.stdout);
     assert!(!info_text.to_ascii_lowercase().contains("ghcup"), "--info mentioned ghcup:\n{info_text}");
     assert!(info_text.contains(&expected_libs.display().to_string()), "--info missing LibDir");
     assert!(info_text.contains(&expected_db.display().to_string()), "--info missing Global Package DB");
 
-    let list = cmd_without_ghc(HSC_PKG, &path).arg("list").output().expect("hsc-pkg list");
+    let list = cmd_without_ghc(hsc_pkg(), &path).arg("list").output().expect("hsc-pkg list");
     assert!(list.status.success(), "stderr: {}", String::from_utf8_lossy(&list.stderr));
     let list_text = String::from_utf8_lossy(&list.stdout);
     assert!(list_text.contains("base-4.21.0.0"), "missing base in hsc-pkg list:\n{list_text}");
@@ -159,15 +168,15 @@ fn install_ghc_shims_points_only_to_hsc_binaries() {
     let path = sanitized_path(tmp.path());
     let shims = tmp.path().join("shims");
 
-    let st = cmd_without_ghc(HSC, &path)
+    let st = cmd_without_ghc(hsc(), &path)
         .args(["--install-ghc-shims", &shims.display().to_string()])
         .output()
         .expect("hsc --install-ghc-shims");
     assert!(st.status.success(), "stderr: {}", String::from_utf8_lossy(&st.stderr));
 
-    let hsc_bin = fs::canonicalize(HSC).expect("canonical hsc");
-    let pkg_bin = fs::canonicalize(HSC_PKG).expect("canonical hsc-pkg");
-    let hsc2hs_bin = fs::canonicalize(HSC_HSC2HS).expect("canonical hsc-hsc2hs");
+    let hsc_bin = fs::canonicalize(hsc()).expect("canonical hsc");
+    let pkg_bin = fs::canonicalize(hsc_pkg()).expect("canonical hsc-pkg");
+    let hsc2hs_bin = fs::canonicalize(hsc2hs()).expect("canonical hsc-hsc2hs");
     for (name, expected) in [
         ("ghc", &hsc_bin),
         ("ghc-pkg", &pkg_bin),
@@ -198,7 +207,7 @@ fn hsc2hs_and_runghc_work_without_ghc() {
         "module Probe where\n#include <HsFFI.h>\nhsIntSize :: Int\nhsIntSize = #size HsInt\n",
     )
     .expect("write Probe.hsc");
-    let out = cmd_without_ghc(HSC_HSC2HS, &path)
+    let out = cmd_without_ghc(hsc2hs(), &path)
         .args([hsc_file.to_str().unwrap(), "-o", hs_out.to_str().unwrap()])
         .output()
         .expect("hsc-hsc2hs");
@@ -207,7 +216,7 @@ fn hsc2hs_and_runghc_work_without_ghc() {
     assert!(generated.contains("hsIntSize = 8"), "unexpected hsc2hs output:\n{generated}");
 
     // hsc --runghc -e works without GHC.
-    let eval = cmd_without_ghc(HSC, &path)
+    let eval = cmd_without_ghc(hsc(), &path)
         .args(["--runghc", "-e", "sum [1..10 :: Int]"])
         .output()
         .expect("hsc --runghc -e");
@@ -226,7 +235,7 @@ fn run_case_both_backends(label: &str, src: &str, flags: &[&str]) {
         let bin = outdir.join("prog");
         fs::create_dir_all(&outdir).expect("create case outdir");
 
-        let build = cmd_without_ghc(HSC, &path)
+        let build = cmd_without_ghc(hsc(), &path)
             .current_dir(&root)
             .args(extra)
             .args(flags)

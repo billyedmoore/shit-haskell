@@ -214,24 +214,27 @@ fn echo_project(name: &str) -> PathBuf {
     dir
 }
 
-/// These need a built `hsc` next to `church` (as in `cargo build --release --workspace`).
-fn have_hsc() -> bool {
-    let ok = church().with_file_name("hsc").is_file();
-    if !ok {
-        eprintln!("skipping: no hsc next to {}", church().display());
-    }
-    ok
+/// As `run_in` for a command that compiles: with the workspace's hsc, built if out of date, named
+/// explicitly rather than left to be discovered (an `HSC_BIN` or `HSC_LIBDIR` in the caller's
+/// environment would otherwise pick the compiler).
+fn run_with_hsc(dir: &std::path::Path, a: &[&str]) -> Output {
+    let hsc = hsc_testkit::toolchain();
+    Command::new(church())
+        .args(a)
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("HSC_BIN", &hsc.hsc)
+        .env("HSC_LIBDIR", &hsc.libdir)
+        .env_remove("HSC_CABAL_DIR")
+        .output()
+        .expect("spawn church")
 }
 
 #[test]
 fn dry_run_plans_without_building_or_writing() {
-    if !have_hsc() {
-        return;
-    }
     let dir = echo_project("dryrun");
-    let exe = church();
     for cmd in [&["build", "--dry-run"][..], &["run", "--dry-run"], &["test", "--dry-run"], &["install", "--dry-run", "--installdir=inst"]] {
-        let out = run_in(&dir, &exe, cmd);
+        let out = run_with_hsc(&dir, cmd);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{cmd:?}: {stderr}");
         assert!(stderr.contains("In order, the following would be built:"), "{cmd:?}: {stderr}");
@@ -242,7 +245,7 @@ fn dry_run_plans_without_building_or_writing() {
         assert!(!dir.join("inst").exists(), "{cmd:?} created the installdir");
     }
 
-    let out = run_in(&dir, &exe, &["freeze", "--dry-run"]);
+    let out = run_with_hsc(&dir, &["freeze", "--dry-run"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stdout).contains("constraints:"));
     assert!(!dir.join("cabal.project.freeze").exists(), "freeze --dry-run wrote the file");
@@ -252,12 +255,8 @@ fn dry_run_plans_without_building_or_writing() {
 
 #[test]
 fn run_passthrough_progress_counter_and_v0_silence() {
-    if !have_hsc() {
-        return;
-    }
     let dir = echo_project("runpass");
-    let exe = church();
-    let out = run_in(&dir, &exe, &["run", "echo", "--frob", "--", "--help", "x"]);
+    let out = run_with_hsc(&dir, &["run", "echo", "--frob", "--", "--help", "x"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), r#"["--help","x"]"#);
@@ -265,8 +264,8 @@ fn run_passthrough_progress_counter_and_v0_silence() {
     assert!(stderr.contains("Resolving dependencies..."), "{stderr}");
     assert!(stderr.contains("] Building executable 'echo' for echo-0.1.0.0.."), "{stderr}");
 
-    let out = run_in(&dir, &exe, &["run", "echo", "-v0", "--frob", "--enable-profiling", "--", "y"]);
-    assert!(out.status.success());
+    let out = run_with_hsc(&dir, &["run", "echo", "-v0", "--frob", "--enable-profiling", "--", "y"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), r#"["y"]"#);
     assert_eq!(String::from_utf8_lossy(&out.stderr), "", "-v0 should be silent");
     let _ = std::fs::remove_dir_all(&dir);

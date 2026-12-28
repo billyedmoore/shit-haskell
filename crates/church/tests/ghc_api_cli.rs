@@ -1,33 +1,12 @@
 //! End-to-end: `church build` on a `tests: True` project whose doctest suite needs the GHC API
-//! warns, skips that suite only, builds the library and exits 0. Needs a built `hsc` (next to
-//! the `church` binary, or `HSC_BIN`) and its libdir (`HSC_LIBDIR`, or `<repo>/libs`); skips
-//! itself when they are missing.
+//! warns, skips that suite only, builds the library and exits 0. Runs the workspace's hsc (built
+//! if out of date) with its libdir.
 
-use std::path::PathBuf;
 use std::process::Command;
-
-fn hsc_bin() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("HSC_BIN") {
-        return Some(PathBuf::from(p));
-    }
-    let p = PathBuf::from(env!("CARGO_BIN_EXE_church")).with_file_name("hsc");
-    p.exists().then_some(p)
-}
-
-fn hsc_libdir() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("HSC_LIBDIR") {
-        return Some(PathBuf::from(p));
-    }
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../libs");
-    p.join("package.conf.d").exists().then_some(p)
-}
 
 #[test]
 fn build_skips_project_enabled_test_suite_that_needs_ghc_api() {
-    let (Some(hsc), Some(libdir)) = (hsc_bin(), hsc_libdir()) else {
-        eprintln!("skipping: no built hsc / libdir");
-        return;
-    };
+    let hsc = hsc_testkit::toolchain();
     let tmp = std::env::temp_dir().join(format!("church-ghc-api-cli-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let proj = tmp.join("proj");
@@ -54,8 +33,8 @@ fn build_skips_project_enabled_test_suite_that_needs_ghc_api() {
         .arg("build")
         .current_dir(&proj)
         .env("HOME", tmp.join("home"))
-        .env("HSC_BIN", &hsc)
-        .env("HSC_LIBDIR", &libdir)
+        .env("HSC_BIN", &hsc.hsc)
+        .env("HSC_LIBDIR", &hsc.libdir)
         .env("RUST_MIN_STACK", "268435456")
         .env_remove("HSC_CABAL_DIR")
         .output()

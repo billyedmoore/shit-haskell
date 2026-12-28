@@ -5,6 +5,9 @@ version.workspace = true
 
 [dependencies]
 
+[dev-dependencies]
+hsc-testkit = { path = "../hsc-testkit" }
+
 [lib]
 name = "hsc"
 path = "src/lib.rs"

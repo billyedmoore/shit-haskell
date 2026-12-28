@@ -6,7 +6,10 @@
 use std::path::Path;
 use std::process::Command;
 
-const HSC: &str = env!("CARGO_BIN_EXE_hsc");
+/// The compiler, with its runtime beside it (`cargo test` alone does not put it there).
+fn hsc() -> &'static Path {
+    &hsc_testkit::toolchain().hsc
+}
 
 fn run(cmd: &mut Command) -> String {
     let out = cmd.output().expect("command runs");
@@ -60,7 +63,7 @@ main = do
     )
     .unwrap();
     let exe = dir.join("prog");
-    run(Command::new(HSC)
+    run(Command::new(hsc())
         .current_dir(&dir)
         .args(["-package", "template-haskell", "Main.hs", "-o"])
         .arg(&exe)

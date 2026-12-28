@@ -16,6 +16,9 @@ sha2 = "0.10"
 tar = "0.4"
 ureq = { version = "2", features = ["tls"] }
 
+[dev-dependencies]
+hsc-testkit = { path = "../hsc-testkit" }
+
 [lib]
 name = "church"
 path = "src/lib.rs"
