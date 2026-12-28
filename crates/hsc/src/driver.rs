@@ -6640,7 +6640,10 @@ pub fn write_native_with_rts(
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let runtime = exe.parent().map(|d| d.join("libhsc.a")).unwrap_or_default();
     if !runtime.is_file() {
-        return Err(format!("runtime library not found: {}", runtime.display()));
+        return Err(format!(
+            "runtime library not found: {} (it is put beside hsc by `cargo build -p hsc`)",
+            runtime.display()
+        ));
     }
     // The build directory sits beside the output, not in the temporary directory, which may be a small tmpfs.
     static BUILD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

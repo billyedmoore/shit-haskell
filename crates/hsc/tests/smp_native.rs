@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const HSC: &str = env!("CARGO_BIN_EXE_hsc");
+/// The compiler, with its runtime beside it (`cargo test` alone does not put it there).
+fn hsc() -> &'static Path {
+    &hsc_testkit::toolchain().hsc
+}
 
 struct TempDir(PathBuf);
 
@@ -39,7 +42,7 @@ fn repo_root() -> PathBuf {
 }
 
 fn compile_hs(src: &Path, extra: &[&str], out_path: &Path) {
-    let st = Command::new(HSC)
+    let st = Command::new(hsc())
         .current_dir(repo_root())
         .args(["--native", "-O1"])
         .args(extra)
@@ -59,7 +62,7 @@ fn compile_hs(src: &Path, extra: &[&str], out_path: &Path) {
 
 #[test]
 fn info_reports_smp_and_threaded_way() {
-    let out = Command::new(HSC).arg("--info").output().expect("run hsc --info");
+    let out = Command::new(hsc()).arg("--info").output().expect("run hsc --info");
     assert!(out.status.success(), "hsc --info failed");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(

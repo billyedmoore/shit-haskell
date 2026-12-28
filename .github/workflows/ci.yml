@@ -1,12 +1,13 @@
 name: CI
 
 # Always-on verification for every push to main and every pull request (no label gating):
-#   1. build        — Rust & Python unit tests, GHC-independence tests, smoke & retention checks
-#   2. corpus       — Full difftest differential suite against GHC 9.12.2 (interpreter & native)
-#   3. realworld    — Real Hackage programs (happy, alex, aeson, ShellCheck): byte-for-byte parity,
+#   1. test         — `cargo test --workspace` from a clean checkout (unit and integration tests)
+#   2. build        — Python unit tests, GHC-independence tests, smoke & retention checks
+#   3. corpus       — Full difftest differential suite against GHC 9.12.2 (interpreter & native)
+#   4. realworld    — Real Hackage programs (happy, alex, aeson, ShellCheck): byte-for-byte parity,
 #                     compile time (with phase breakdown), and runtime vs GHC & PR base
-#   4. compile-time — Cold/warm compile times & phase breakdowns on bench/progs + stress workloads
-#   5. runtime      — Native runtime & compile benchmarks on bench/progs at -O0, -O1, -O2
+#   5. compile-time — Cold/warm compile times & phase breakdowns on bench/progs + stress workloads
+#   6. runtime      — Native runtime & compile benchmarks on bench/progs at -O0, -O1, -O2
 
 on:
   push:
@@ -32,6 +33,19 @@ env:
   RUST_TOOLCHAIN: '1.92.0'
 
 jobs:
+  test:
+    name: cargo test (workspace)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal && rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@v2
+      # Nothing is built first: the integration tests build the hsc toolchain they run (hsc-testkit).
+      - name: cargo test
+        run: cargo test --workspace
+
   build:
     name: Build & unit tests
     runs-on: ubuntu-latest
@@ -45,8 +59,6 @@ jobs:
         run: cargo build --release -p hsc
       - name: Benchmark tooling tests
         run: python3 -m unittest discover -s tools -p 'test_*.py'
-      - name: Rust unit tests
-        run: cargo test -p hsc --lib
       - name: GHC independence tests
         run: |
           cargo test --release -p hsc --test no_ghc

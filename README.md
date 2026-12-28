@@ -22,6 +22,15 @@ target/release/hsc --install-ghc-shims DIR
 ## Test
 
 ```sh
+cargo test
+```
+
+runs every crate's tests from a clean checkout, with nothing to build first. The integration
+tests that run the compiler (in `crates/hsc/tests` and `crates/church/tests`) get it from
+`hsc-testkit`, which builds `hsc` with its runtime archive for the profile the tests were built
+with (`cargo test --release` tests a release hsc) and fails, rather than skips, if it cannot.
+
+```sh
 cargo test -p hsc --lib
 cargo build -p difftest
 ./target/debug/difftest --hsc target/release/hsc --timeout 180 --work target/difftest tests/
