@@ -88,23 +88,7 @@ pub(crate) fn fail_exception_call(msg: &str) -> Option<(&'static str, String)> {
     None
 }
 
-/// The constructors the runtime builds: each has an id in every program.
-pub const RTS_CONS: &[&str] = &[
-    "Builtin.()",
-    "Builtin.(,)",
-    "Builtin.(,,)",
-    "Builtin.:",
-    "Builtin.[]",
-    "GHC.Internal.Exception.ErrorCall",
-    "GHC.Internal.Maybe.Just",
-    "GHC.Internal.Maybe.Nothing",
-    "GHC.Internal.Real.:%",
-    "GHC.Num.Integer.IN",
-    "GHC.Num.Integer.IP",
-    "GHC.Num.Integer.IS",
-    "GHC.Types.False",
-    "GHC.Types.True",
-];
+pub use hsc_rts::abi::RTS_CONS;
 
 /// The global names an expression mentions.
 pub(crate) fn mentions<'a>(e: &'a Core, out: &mut Vec<&'a str>) {

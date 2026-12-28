@@ -1,0 +1,12 @@
+[package]
+name = "hsc-rts"
+description = "The hsc runtime: the native back end's machine and the support the interpreter shares with it"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[lib]
+name = "hsc_rts"
+path = "src/lib.rs"

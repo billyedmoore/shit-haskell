@@ -13,7 +13,7 @@ use super::prims::{
     CON_IS,
 };
 use super::Machine;
-use crate::interp::bigint::{
+use crate::bigint::{
     bitwise, limb64, limb64_count, shift_left, shift_right, BigInt,
 };
 
@@ -1847,12 +1847,12 @@ fn op_encode_double(m: &mut Machine) -> Option<Word> {
     let _ = force_integer_arg(m, 0)?;
     let e = int_of_arg(m, 1)?;
     let x = match view_forced(m, m.args[0]) {
-        IntView::Small(n) => crate::interp::bigint::ldexp(n as f64, e),
+        IntView::Small(n) => crate::bigint::ldexp(n as f64, e),
         // SAFETY: `bp` is forced with `len` limbs and nothing allocates here.
         IntView::Big { neg, bp, len } if len <= 2 => {
-            crate::interp::bigint::ldexp(small_big_to_f64(neg, unsafe { limbs_of(bp, len) }), e)
+            crate::bigint::ldexp(small_big_to_f64(neg, unsafe { limbs_of(bp, len) }), e)
         }
-        other => crate::interp::bigint::ldexp(view_to_bigint(other).to_f64(), e),
+        other => crate::bigint::ldexp(view_to_bigint(other).to_f64(), e),
     };
     Some(super::prims_num::double_value(m, x))
 }
@@ -1966,7 +1966,7 @@ mod tests {
             for n in [0usize, 1, 2, 5, 10, 31, 32, 62, 63, 64, 65, 100, 116, 117, 118, 127, 128, 129, 200] {
                 assert_eq!(
                     test_bit_mag64(neg, &limbs, n),
-                    crate::interp::bigint::test_bit(&b, n),
+                    crate::bigint::test_bit(&b, n),
                     "testBit {neg} {limbs:x?} {n}"
                 );
                 let (rn, rm) = shift_right_u128(neg, mag, n);

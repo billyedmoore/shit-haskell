@@ -2,7 +2,7 @@
 //! frames hold the slots of one function invocation, so evaluation never looks up
 //! names.
 
-pub mod bigint;
+pub use hsc_rts::bigint;
 pub mod code;
 pub mod conc;
 pub mod gc;
@@ -10,7 +10,7 @@ pub mod prims;
 pub mod prims_conc;
 pub mod prims_ghc;
 pub mod ffi;
-pub mod md5;
+pub use hsc_rts::md5;
 
 use std::cell::RefCell;
 use std::collections::HashMap;

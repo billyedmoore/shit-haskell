@@ -61,6 +61,8 @@ pub fn set_runtime(rt: &super::Runtime) {
     RUNTIME.store(rt as *const super::Runtime as usize, Ordering::Relaxed);
     let exports = rt.index.keys().any(|n| crate::core::foreign_export(n).is_some());
     HAS_FOREIGN_EXPORTS.store(exports, Ordering::Relaxed);
+    // C calls back into the program (foreign exports, `wrapper` closures) through the runtime.
+    crate::ccall::set_interp_calls(super::ffi::export_call, super::ffi::wrapper_call);
 }
 
 /// Whether the program has foreign exports (C may call back into it).

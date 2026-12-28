@@ -118,7 +118,7 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
         }
         "dataToTag#" => {
             let Some(v) = force_arg(m, 0) else { return Some(0) };
-            let tag = crate::interp::prims::con_tag(m.con_name(v));
+            let tag = crate::primops::con_tag(m.con_name(v));
             int_value(m, tag)
         }
         // StablePtr# has AddrRep (identical layout to Addr# so castStablePtrToPtr and

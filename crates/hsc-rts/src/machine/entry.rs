@@ -3,7 +3,7 @@
 
 use super::heap::{self, kind, Word};
 use super::{Machine, Program, ARG_SLOTS};
-use crate::native::codegen::frame;
+use crate::abi::frame;
 
 // The generated code takes the machine record by pointer and reads only its leading words (see
 // `Machine`); the heap inside it is never touched from assembly.
@@ -352,7 +352,7 @@ unsafe fn invoke_native_callback(
 /// `ints`/`floats` hold the export's arguments, as its C stub packs them.
 unsafe fn export_call(name: &str, ints: *const u64, floats: *const f64) -> Result<u64, String> {
     let m = current_callback_machine()?;
-    let (args, ret, io, _) = crate::core::foreign_export(name).ok_or("not an export")?;
+    let (args, ret, io, _) = crate::ccall::foreign_export(name).ok_or("not an export")?;
     if m.rts_global(name).is_none() {
         return Err("not in the program".into());
     }
@@ -684,7 +684,7 @@ pub extern "C" fn hsc_apply_slow(m: *mut Machine) -> i32 {
                 // The allocation may have collected: the function is read again from R1 (a root),
                 // since `f` is the address it had before.
                 let f = heap::untag(m.r1);
-                m.heap_set(pap, heap::header(super::super::native::codegen::PAP, (n + 1) as u32, n as u32));
+                m.heap_set(pap, heap::header(super::heap::kind::PAP, (n + 1) as u32, n as u32));
                 m.heap_set(pap + 8, f);
                 for i in 0..n {
                     let v = m.stack_load(m.sp + 8 * i as Word);
@@ -724,7 +724,7 @@ pub extern "C" fn hsc_unwind(m: *mut Machine) -> i32 {
     let m = unsafe { &mut *m };
     // Unwinding pops frames without returning to them, and writes the stack.
     m.disarm_clean();
-    let mut p = m.sp + 8 * crate::native::codegen::frame::words(m.top);
+    let mut p = m.sp + 8 * crate::abi::frame::words(m.top);
     loop {
         let ret = m.stack_load(p);
         let fkind = super::frame_word(ret, 16);
@@ -735,7 +735,7 @@ pub extern "C" fn hsc_unwind(m: *mut Machine) -> i32 {
                 return 0;
             }
             frame::BODY | frame::BODY_MAP | frame::BODY_MAP256 => {
-                let size = crate::native::codegen::frame::words(super::frame_word(ret, 8));
+                let size = crate::abi::frame::words(super::frame_word(ret, 8));
                 p += 8 * size;
             }
             frame::UPDATE => {
