@@ -799,6 +799,17 @@ impl Heap {
     /// word (the data) is aligned to `align` bytes; it is zeroed and given header `h`. `pinned`
     /// says whether it reports itself pinned (`isByteArrayPinned#`).
     pub fn alloc_pinned(&mut self, total: usize, align: usize, h: Word, pinned: bool) -> Word {
+        self.alloc_pinned_inner(total, align, h, pinned, true)
+    }
+
+    /// Like `alloc_pinned`, but leaves the object's payload uninitialized (zeroing only alignment
+    /// filler words before the header). Used by `newByteArray#`/`newPinnedByteArray#` whose
+    /// GHC primop contract leaves payload bytes undefined.
+    pub fn alloc_pinned_uninit(&mut self, total: usize, align: usize, h: Word, pinned: bool) -> Word {
+        self.alloc_pinned_inner(total, align, h, pinned, false)
+    }
+
+    fn alloc_pinned_inner(&mut self, total: usize, align: usize, h: Word, pinned: bool, zero_payload: bool) -> Word {
         let align = align.max(16).next_power_of_two() as Word;
         let bytes = (total.max(2) * 8) as Word;
         // The header sits just before an aligned data address.
@@ -825,7 +836,9 @@ impl Heap {
             // The trigger counts what the request needed (an alignment far beyond the size
             // takes that much address space until a collection frees the object).
             self.pinned_since_gc += (bytes + align) as usize;
-            Self::zero(p, p + bytes);
+            if zero_payload {
+                Self::zero(p, p + bytes);
+            }
             self.set_word(p, 0, h);
             return p;
         }
@@ -846,7 +859,11 @@ impl Heap {
             p = place(free);
         }
         // The padding before the object reads as one-word fillers (zero words).
-        Self::zero(free, p + bytes);
+        if zero_payload {
+            Self::zero(free, p + bytes);
+        } else if p > free {
+            Self::zero(free, p);
+        }
         self.pinned_since_gc += (p + bytes - free) as usize;
         self.pinned_cur[k] = (p + bytes, lim);
         self.set_word(p, 0, h);

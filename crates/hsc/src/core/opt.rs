@@ -5699,6 +5699,680 @@ pub(crate) fn unpack_known_con_args(binds: &mut [TopBind], own_start: usize) -> 
     changed
 }
 
+/// Unpacks known-constructor parameters of local recursive `let` loops (such as `foldl'` over
+/// product accumulators `VarAcc`, `SkewAcc`, or `(MVector, Int)`).
+///
+/// When a single-binding local recursive `let f = \p0 .. pn -> body in let_body` never escapes,
+/// scrutinizes parameter `p_i` as constructor `C`, and every call to `f` passes either a known
+/// `C` constructor (direct `Core::Con` or local `let`-bound `Con` of atoms in scope) or, inside
+/// `body`, passes `p_i` itself through unchanged (e.g. stream `Skip` branches), `p_i` is flattened
+/// into its field parameters and reconstructed via `let p_i = C f0 .. fk` at the top of `body`.
+/// Subsequent simplification eliminates all in-loop boxing, `seq` checks, and pattern matches,
+/// sinking reconstruction into exit branches (`Done -> acc`).
+pub(crate) fn unpack_local_loop_con_args(binds: &mut [TopBind], own_start: usize) -> HashSet<String> {
+    unpack_local_loop_con_args_filtered(binds, own_start, None)
+}
+
+pub(crate) fn unpack_local_loop_con_args_filtered(
+    binds: &mut [TopBind],
+    own_start: usize,
+    only: Option<&HashSet<String>>,
+) -> HashSet<String> {
+    const ULCA_ID_STRIDE: u64 = 1 << 12;
+    let slice = &mut binds[own_start..];
+    let n_chunks = slice.len().div_ceil(32).max(1) as u64;
+    let base_id = super::simplify::reserve_fresh_range(n_chunks.saturating_mul(ULCA_ID_STRIDE));
+
+    let chunks = crate::pool::par_for_each_chunk_mut_collect(slice, 32, 32, |chunk_start, chunk| {
+        let chunk_idx = (chunk_start / 32) as u64;
+        let mut next_id = base_id.saturating_add(chunk_idx.saturating_mul(ULCA_ID_STRIDE));
+        let id_limit = next_id.saturating_add(ULCA_ID_STRIDE);
+        let mut local_changed = Vec::new();
+        let mut env = UlcaEnv::default();
+        for b in chunk.iter_mut() {
+            if b.name.contains(".$rule%") || b.name == "GHC.Magic.noinline" {
+                continue;
+            }
+            if only.is_some_and(|set| !set.contains(&b.name)) {
+                continue;
+            }
+            if !has_single_lambda_let(&b.body) {
+                continue;
+            }
+            env.next_ver = 0;
+            env.versions.clear();
+            env.local_cons.clear();
+            let mut did = false;
+            ulca_walk(&mut b.body, &mut env, &mut next_id, id_limit, &mut did);
+            if did {
+                local_changed.push(b.name.clone());
+            }
+        }
+        local_changed
+    });
+
+    let mut changed = HashSet::default();
+    for c in chunks {
+        changed.extend(c);
+    }
+    changed
+}
+
+fn has_single_lambda_let(e: &Core) -> bool {
+    match e {
+        Core::Var(_) | Core::Lit(_) | Core::Fail(_) => false,
+        Core::App(f, a) => has_single_lambda_let(f) || has_single_lambda_let(a),
+        Core::Lam(_, b) => has_single_lambda_let(b),
+        Core::Let(bs, body) => {
+            (bs.len() == 1 && matches!(bs[0].1, Core::Lam(..)))
+                || bs.iter().any(|(_, r)| has_single_lambda_let(r))
+                || has_single_lambda_let(body)
+        }
+        Core::Case(s, _, alts) => {
+            has_single_lambda_let(s)
+                || alts.iter().any(|a| {
+                    let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
+                    has_single_lambda_let(b)
+                })
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => args.iter().any(has_single_lambda_let),
+    }
+}
+
+#[derive(Default)]
+struct UlcaEnv {
+    next_ver: u32,
+    versions: HashMap<String, u32>,
+    local_cons: HashMap<String, (u32, String, Vec<KcaAtom>)>,
+}
+
+impl UlcaEnv {
+    fn ver(&self, name: &str) -> u32 {
+        self.versions.get(name).copied().unwrap_or(0)
+    }
+
+    fn push(&mut self, name: &str) -> (Option<u32>, Option<(u32, String, Vec<KcaAtom>)>) {
+        self.next_ver += 1;
+        let v = self.next_ver;
+        let prev_v = self.versions.insert(name.to_string(), v);
+        let prev_c = self.local_cons.remove(name);
+        (prev_v, prev_c)
+    }
+
+    fn pop(&mut self, name: &str, saved: (Option<u32>, Option<(u32, String, Vec<KcaAtom>)>)) {
+        match saved.0 {
+            Some(v) => {
+                self.versions.insert(name.to_string(), v);
+            }
+            None => {
+                self.versions.remove(name);
+            }
+        }
+        match saved.1 {
+            Some(c) => {
+                self.local_cons.insert(name.to_string(), c);
+            }
+            None => {
+                self.local_cons.remove(name);
+            }
+        }
+    }
+
+    fn bind_let_cons(&mut self, bs: &[(String, Core)]) {
+        for (x, r) in bs {
+            if let Core::Con(con, fields) = r {
+                if !kca_is_dict_con(con)
+                    && !fields.is_empty()
+                    && fields.len() <= 6
+                    && fields.iter().all(kca_is_atom)
+                    && !fields.iter().any(|f| matches!(f, Core::Var(w) if bs.iter().any(|(bx, _)| bx == w)))
+                {
+                    let atoms = fields
+                        .iter()
+                        .map(|f| match f {
+                            Core::Var(v) => KcaAtom::Var(v.clone(), self.ver(v)),
+                            Core::Lit(l) => KcaAtom::Lit(l.clone()),
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    let xv = self.ver(x);
+                    self.local_cons.insert(x.clone(), (xv, con.clone(), atoms));
+                }
+            }
+        }
+    }
+
+    fn bind_case_con(
+        &mut self,
+        binder: &str,
+        con: &str,
+        xs: &[String],
+    ) -> Option<Option<(u32, String, Vec<KcaAtom>)>> {
+        if kca_is_dict_con(con) || xs.is_empty() || xs.len() > 6 || xs.iter().any(|x| x == binder) {
+            return None;
+        }
+        let atoms = xs.iter().map(|x| KcaAtom::Var(x.clone(), self.ver(x))).collect();
+        let bv = self.ver(binder);
+        Some(self.local_cons.insert(binder.to_string(), (bv, con.to_string(), atoms)))
+    }
+
+    fn restore_local_con(&mut self, name: &str, prev: Option<Option<(u32, String, Vec<KcaAtom>)>>) {
+        if let Some(slot) = prev {
+            match slot {
+                Some(c) => {
+                    self.local_cons.insert(name.to_string(), c);
+                }
+                None => {
+                    self.local_cons.remove(name);
+                }
+            }
+        }
+    }
+
+    fn resolve_local_con(&self, name: &str) -> Option<(&str, &[KcaAtom])> {
+        let (v, con, atoms) = self.local_cons.get(name)?;
+        if *v != self.ver(name) {
+            return None;
+        }
+        let ok = atoms.iter().all(|a| match a {
+            KcaAtom::Var(av, aver) => self.ver(av) == *aver,
+            KcaAtom::Lit(_) => true,
+        });
+        ok.then_some((con.as_str(), atoms.as_slice()))
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum UlcaParamState {
+    Unknown,
+    Con(String, usize),
+    Invalid,
+}
+
+enum UlcaParamPlan {
+    Keep(String),
+    Unpack {
+        orig: String,
+        con: String,
+        fresh: Vec<String>,
+    },
+}
+
+struct UlcaScan<'a> {
+    fname: &'a str,
+    f_ver: u32,
+    params: &'a [String],
+    p_vers: &'a [u32],
+    escaped: bool,
+    states: Vec<UlcaParamState>,
+    has_concrete: Vec<bool>,
+}
+
+impl UlcaScan<'_> {
+    fn scan(&mut self, e: &Core, env: &mut UlcaEnv, in_self: bool) {
+        if self.escaped {
+            return;
+        }
+        match e {
+            Core::Var(v) => {
+                if v == self.fname && env.ver(v) == self.f_ver {
+                    self.escaped = true;
+                }
+            }
+            Core::Lit(_) | Core::Fail(_) => {}
+            Core::App(..) => {
+                let mut args: Vec<&Core> = Vec::new();
+                let mut head = e;
+                while let Core::App(f, a) = head {
+                    args.push(a);
+                    head = f;
+                }
+                args.reverse();
+                for a in &args {
+                    self.scan(a, env, in_self);
+                    if self.escaped {
+                        return;
+                    }
+                }
+                if let Core::Var(v) = head {
+                    if v == self.fname && env.ver(v) == self.f_ver {
+                        if args.len() < self.params.len() {
+                            self.escaped = true;
+                            return;
+                        }
+                        for (i, a) in args[..self.params.len()].iter().enumerate() {
+                            if self.states[i] == UlcaParamState::Invalid {
+                                continue;
+                            }
+                            match a {
+                                Core::Con(con, fields)
+                                    if !kca_is_dict_con(con) && !fields.is_empty() && fields.len() <= 6 =>
+                                {
+                                    self.record_con(i, con, fields.len());
+                                }
+                                Core::Var(av)
+                                    if in_self
+                                        && av == &self.params[i]
+                                        && env.ver(av) == self.p_vers[i] =>
+                                {
+                                    // Unchanged self-recursive passthrough (e.g. stream Skip).
+                                }
+                                Core::Var(av) => {
+                                    if let Some((con, atoms)) = env.resolve_local_con(av) {
+                                        let con = con.to_string();
+                                        let n = atoms.len();
+                                        self.record_con(i, &con, n);
+                                    } else {
+                                        self.states[i] = UlcaParamState::Invalid;
+                                    }
+                                }
+                                _ => {
+                                    self.states[i] = UlcaParamState::Invalid;
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+                self.scan(head, env, in_self);
+            }
+            Core::Lam(x, b) => {
+                let saved = env.push(x);
+                self.scan(b, env, in_self);
+                env.pop(x, saved);
+            }
+            Core::Let(bs, body) => {
+                let saved: Vec<_> = bs.iter().map(|(x, _)| (x.as_str(), env.push(x))).collect();
+                for (_, r) in bs {
+                    self.scan(r, env, in_self);
+                    if self.escaped {
+                        break;
+                    }
+                }
+                if !self.escaped {
+                    env.bind_let_cons(bs);
+                    self.scan(body, env, in_self);
+                }
+                for (x, s) in saved.into_iter().rev() {
+                    env.pop(x, s);
+                }
+            }
+            Core::Case(s, binder, alts) => {
+                self.scan(s, env, in_self);
+                if self.escaped {
+                    return;
+                }
+                let saved_b = env.push(binder);
+                for alt in alts {
+                    match alt {
+                        Alt::Con(con, xs, b) => {
+                            let saved_xs: Vec<_> = xs.iter().map(|x| (x.as_str(), env.push(x))).collect();
+                            let prev_bc = env.bind_case_con(binder, con, xs);
+                            self.scan(b, env, in_self);
+                            env.restore_local_con(binder, prev_bc);
+                            for (x, sv) in saved_xs.into_iter().rev() {
+                                env.pop(x, sv);
+                            }
+                        }
+                        Alt::Lit(_, b) | Alt::Default(b) => self.scan(b, env, in_self),
+                    }
+                    if self.escaped {
+                        break;
+                    }
+                }
+                env.pop(binder, saved_b);
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => {
+                for a in args {
+                    self.scan(a, env, in_self);
+                    if self.escaped {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_con(&mut self, i: usize, con: &str, arity: usize) {
+        self.has_concrete[i] = true;
+        match &self.states[i] {
+            UlcaParamState::Unknown => {
+                self.states[i] = UlcaParamState::Con(con.to_string(), arity);
+            }
+            UlcaParamState::Con(c0, a0) if c0 == con && *a0 == arity => {}
+            _ => {
+                self.states[i] = UlcaParamState::Invalid;
+            }
+        }
+    }
+}
+
+fn ulca_rewrite(
+    e: &mut Core,
+    fname: &str,
+    f_ver: u32,
+    p_vers: &[u32],
+    plan: &[UlcaParamPlan],
+    env: &mut UlcaEnv,
+    in_self: bool,
+) {
+    match e {
+        Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+        Core::App(..) => {
+            let is_target = {
+                let mut head = &*e;
+                while let Core::App(f, _) = head {
+                    head = f;
+                }
+                matches!(head, Core::Var(v) if v == fname && env.ver(v) == f_ver)
+            };
+            if !is_target {
+                let Core::App(f, a) = e else { unreachable!() };
+                ulca_rewrite(f, fname, f_ver, p_vers, plan, env, in_self);
+                ulca_rewrite(a, fname, f_ver, p_vers, plan, env, in_self);
+                return;
+            }
+            let mut args: Vec<Core> = Vec::new();
+            let mut cur = std::mem::replace(e, Core::Fail(String::new()));
+            while let Core::App(f, a) = cur {
+                args.push(*a);
+                cur = *f;
+            }
+            args.reverse();
+            for a in &mut args {
+                ulca_rewrite(a, fname, f_ver, p_vers, plan, env, in_self);
+            }
+            let mut out = cur;
+            let mut iter = args.into_iter();
+            for (i, pp) in plan.iter().enumerate() {
+                let a = iter.next().expect("ulca: saturated call");
+                match pp {
+                    UlcaParamPlan::Keep(_) => {
+                        out = Core::App(Box::new(out), Box::new(a));
+                    }
+                    UlcaParamPlan::Unpack { orig, fresh, .. } => match a {
+                        Core::Con(_, fields) => {
+                            for field in fields {
+                                out = Core::App(Box::new(out), Box::new(field));
+                            }
+                        }
+                        Core::Var(av) if in_self && av == *orig && env.ver(&av) == p_vers[i] => {
+                            for fp in fresh {
+                                out = Core::App(Box::new(out), Box::new(Core::Var(fp.clone())));
+                            }
+                        }
+                        Core::Var(av) => {
+                            let (_, atoms) = env.resolve_local_con(&av).expect("ulca: local con");
+                            let repls: Vec<Core> = atoms
+                                .iter()
+                                .map(|at| match at {
+                                    KcaAtom::Var(v, _) => Core::Var(v.clone()),
+                                    KcaAtom::Lit(l) => Core::Lit(l.clone()),
+                                })
+                                .collect();
+                            for r in repls {
+                                out = Core::App(Box::new(out), Box::new(r));
+                            }
+                        }
+                        other => unreachable!("ulca: unexpected arg {other:?}"),
+                    },
+                }
+            }
+            for extra in iter {
+                out = Core::App(Box::new(out), Box::new(extra));
+            }
+            *e = out;
+        }
+        Core::Lam(x, b) => {
+            let x_owned = x.clone();
+            let saved = env.push(&x_owned);
+            ulca_rewrite(b, fname, f_ver, p_vers, plan, env, in_self);
+            env.pop(&x_owned, saved);
+        }
+        Core::Let(bs, body) => {
+            let names: Vec<String> = bs.iter().map(|(x, _)| x.clone()).collect();
+            let saved: Vec<_> = names.iter().map(|x| env.push(x)).collect();
+            for (_, r) in bs.iter_mut() {
+                ulca_rewrite(r, fname, f_ver, p_vers, plan, env, in_self);
+            }
+            env.bind_let_cons(bs);
+            ulca_rewrite(body, fname, f_ver, p_vers, plan, env, in_self);
+            for (x, s) in names.iter().zip(saved).rev() {
+                env.pop(x, s);
+            }
+        }
+        Core::Case(s, binder, alts) => {
+            ulca_rewrite(s, fname, f_ver, p_vers, plan, env, in_self);
+            let b_owned = binder.clone();
+            let saved_b = env.push(&b_owned);
+            for alt in alts {
+                match alt {
+                    Alt::Con(con, xs, b) => {
+                        let con_owned = con.clone();
+                        let xs_owned = xs.clone();
+                        let saved_xs: Vec<_> = xs_owned.iter().map(|x| env.push(x)).collect();
+                        let prev_bc = env.bind_case_con(&b_owned, &con_owned, &xs_owned);
+                        ulca_rewrite(b, fname, f_ver, p_vers, plan, env, in_self);
+                        env.restore_local_con(&b_owned, prev_bc);
+                        for (x, sv) in xs_owned.iter().zip(saved_xs).rev() {
+                            env.pop(x, sv);
+                        }
+                    }
+                    Alt::Lit(_, b) | Alt::Default(b) => ulca_rewrite(b, fname, f_ver, p_vers, plan, env, in_self),
+                }
+            }
+            env.pop(&b_owned, saved_b);
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => {
+            for a in args {
+                ulca_rewrite(a, fname, f_ver, p_vers, plan, env, in_self);
+            }
+        }
+    }
+}
+
+fn try_unpack_local_loop(
+    fname: &str,
+    rhs: &mut Core,
+    let_body: &mut Core,
+    env: &mut UlcaEnv,
+    f_ver: u32,
+    next_id: &mut u64,
+    id_limit: u64,
+) -> bool {
+    const MAX_LOOP_PARAMS: usize = 12;
+    let mut params = Vec::new();
+    let mut cur: &Core = rhs;
+    while let Core::Lam(p, inner) = cur {
+        params.push(p.clone());
+        cur = inner;
+    }
+    if params.is_empty() || params.len() > MAX_LOOP_PARAMS {
+        return false;
+    }
+    let mut distinct = HashSet::default();
+    if !params.iter().all(|p| p != fname && distinct.insert(p.as_str())) {
+        return false;
+    }
+    let mut scrutinized = HashMap::default();
+    kca_collect_scrutinized_cons(cur, &params, &mut scrutinized);
+    if scrutinized.is_empty() {
+        return false;
+    }
+
+    // Push `params` versions to scan `inner`, and scan `let_body` at the outer `env` level.
+    let mut saved_params = Vec::with_capacity(params.len());
+    let mut p_vers = Vec::with_capacity(params.len());
+    for p in &params {
+        saved_params.push(env.push(p));
+        p_vers.push(env.ver(p));
+    }
+    let mut scan = UlcaScan {
+        fname,
+        f_ver,
+        params: &params,
+        p_vers: &p_vers,
+        escaped: false,
+        states: vec![UlcaParamState::Unknown; params.len()],
+        has_concrete: vec![false; params.len()],
+    };
+    scan.scan(cur, env, true);
+    for (p, s) in params.iter().zip(saved_params).rev() {
+        env.pop(p, s);
+    }
+    if scan.escaped {
+        return false;
+    }
+    scan.scan(let_body, env, false);
+    if scan.escaped {
+        return false;
+    }
+
+    let mut plan = Vec::with_capacity(params.len());
+    let mut new_param_count = 0usize;
+    let mut any_unpack = false;
+    let mut cand_id = *next_id;
+    for (i, p) in params.iter().enumerate() {
+        let unpack = if scan.has_concrete[i] {
+            if let UlcaParamState::Con(con, arity) = &scan.states[i] {
+                scrutinized
+                    .get(p)
+                    .is_some_and(|cons| cons.contains(&(con.clone(), *arity)))
+                    .then_some((con.clone(), *arity))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((con, arity)) = unpack {
+            if new_param_count + arity <= MAX_LOOP_PARAMS && cand_id + (arity as u64) <= id_limit {
+                let mut fresh = Vec::with_capacity(arity);
+                for _ in 0..arity {
+                    fresh.push(format!("lku%{cand_id}"));
+                    cand_id += 1;
+                }
+                new_param_count += arity;
+                any_unpack = true;
+                plan.push(UlcaParamPlan::Unpack {
+                    orig: p.clone(),
+                    con,
+                    fresh,
+                });
+                continue;
+            }
+        }
+        new_param_count += 1;
+        plan.push(UlcaParamPlan::Keep(p.clone()));
+    }
+    if !any_unpack || new_param_count > MAX_LOOP_PARAMS {
+        return false;
+    }
+    *next_id = cand_id;
+
+    // Rewrite external calls in `let_body`.
+    ulca_rewrite(let_body, fname, f_ver, &p_vers, &plan, env, false);
+
+    // Strip original lambdas from `rhs`, rewrite recursive calls in `inner`, reconstruct `let p_i = C f0..fk`.
+    let mut body = std::mem::replace(rhs, Core::Fail(String::new()));
+    for _ in 0..params.len() {
+        let Core::Lam(_, inner) = body else { unreachable!() };
+        body = *inner;
+    }
+    let mut saved_params_rw = Vec::with_capacity(params.len());
+    let mut p_vers_rw = Vec::with_capacity(params.len());
+    for p in &params {
+        saved_params_rw.push(env.push(p));
+        p_vers_rw.push(env.ver(p));
+    }
+    ulca_rewrite(&mut body, fname, f_ver, &p_vers_rw, &plan, env, true);
+    for (p, s) in params.iter().zip(saved_params_rw).rev() {
+        env.pop(p, s);
+    }
+
+    let mut reconstruct = Vec::new();
+    let mut new_params = Vec::with_capacity(new_param_count);
+    for pp in plan {
+        match pp {
+            UlcaParamPlan::Keep(p) => new_params.push(p),
+            UlcaParamPlan::Unpack { orig, con, fresh } => {
+                let fields: Vec<Core> = fresh.iter().map(|fp| Core::Var(fp.clone())).collect();
+                reconstruct.push((orig, Core::Con(con, fields)));
+                new_params.extend(fresh);
+            }
+        }
+    }
+    if !reconstruct.is_empty() {
+        body = Core::Let(reconstruct, Box::new(body));
+    }
+    for p in new_params.into_iter().rev() {
+        body = Core::Lam(p, Box::new(body));
+    }
+    *rhs = body;
+    true
+}
+
+fn ulca_walk(e: &mut Core, env: &mut UlcaEnv, next_id: &mut u64, id_limit: u64, changed: &mut bool) {
+    match e {
+        Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+        Core::App(f, a) => {
+            ulca_walk(f, env, next_id, id_limit, changed);
+            ulca_walk(a, env, next_id, id_limit, changed);
+        }
+        Core::Lam(x, b) => {
+            let x_owned = x.clone();
+            let saved = env.push(&x_owned);
+            ulca_walk(b, env, next_id, id_limit, changed);
+            env.pop(&x_owned, saved);
+        }
+        Core::Let(bs, body) => {
+            let names: Vec<String> = bs.iter().map(|(x, _)| x.clone()).collect();
+            let saved: Vec<_> = names.iter().map(|x| env.push(x)).collect();
+            if bs.len() == 1 {
+                let f_ver = env.ver(&names[0]);
+                if try_unpack_local_loop(&names[0], &mut bs[0].1, body, env, f_ver, next_id, id_limit) {
+                    *changed = true;
+                }
+            }
+            for (_, r) in bs.iter_mut() {
+                ulca_walk(r, env, next_id, id_limit, changed);
+            }
+            env.bind_let_cons(bs);
+            ulca_walk(body, env, next_id, id_limit, changed);
+            for (x, s) in names.iter().zip(saved).rev() {
+                env.pop(x, s);
+            }
+        }
+        Core::Case(s, binder, alts) => {
+            ulca_walk(s, env, next_id, id_limit, changed);
+            let b_owned = binder.clone();
+            let saved_b = env.push(&b_owned);
+            for alt in alts {
+                match alt {
+                    Alt::Con(con, xs, b) => {
+                        let con_owned = con.clone();
+                        let xs_owned = xs.clone();
+                        let saved_xs: Vec<_> = xs_owned.iter().map(|x| env.push(x)).collect();
+                        let prev_bc = env.bind_case_con(&b_owned, &con_owned, &xs_owned);
+                        ulca_walk(b, env, next_id, id_limit, changed);
+                        env.restore_local_con(&b_owned, prev_bc);
+                        for (x, sv) in xs_owned.iter().zip(saved_xs).rev() {
+                            env.pop(x, sv);
+                        }
+                    }
+                    Alt::Lit(_, b) | Alt::Default(b) => ulca_walk(b, env, next_id, id_limit, changed),
+                }
+            }
+            env.pop(&b_owned, saved_b);
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => {
+            for a in args {
+                ulca_walk(a, env, next_id, id_limit, changed);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod literal_tests {
     use super::*;
@@ -7351,6 +8025,77 @@ mod int_checks_tests {
         assert!(
             changed.is_empty(),
             "byteArrayContents# scrutinee must NOT be peeled, got {changed:?}"
+        );
+    }
+
+    #[test]
+    fn unpack_local_loop_con_args_unpacks_nonrec_join_point_tuple() {
+        // let jp = \s r -> case r of Builtin.(,,) a b c -> a +# b +# c
+        // in case x of
+        //      1# -> jp s0 (Builtin.(,,) 1# 2# 3#)
+        //      _  -> case y as yr of Builtin.(,,) d e f -> jp s0 yr
+        let jp_rhs = Core::Lam(
+            "s".into(),
+            Box::new(Core::Lam(
+                "r".into(),
+                Box::new(Core::Case(
+                    Box::new(var("r")),
+                    "rb".into(),
+                    vec![Alt::Con(
+                        "Builtin.(,,)".into(),
+                        vec!["a".into(), "b".into(), "c".into()],
+                        Core::Prim(
+                            "+#".into(),
+                            vec![Core::Prim("+#".into(), vec![var("a"), var("b")]), var("c")],
+                        ),
+                    )],
+                )),
+            )),
+        );
+        let let_body = Core::Case(
+            Box::new(var("x")),
+            "xb".into(),
+            vec![
+                Alt::Lit(
+                    Lit::Int(1),
+                    app(
+                        app(var("jp"), var("s0")),
+                        Core::Con(
+                            "Builtin.(,,)".into(),
+                            vec![Core::Lit(Lit::Int(1)), Core::Lit(Lit::Int(2)), Core::Lit(Lit::Int(3))],
+                        ),
+                    ),
+                ),
+                Alt::Default(Core::Case(
+                    Box::new(var("y")),
+                    "yr".into(),
+                    vec![Alt::Con(
+                        "Builtin.(,,)".into(),
+                        vec!["d".into(), "e".into(), "f".into()],
+                        app(app(var("jp"), var("s0")), var("yr")),
+                    )],
+                )),
+            ],
+        );
+        let mut binds = vec![TopBind {
+            name: "T.joinUnpack".into(),
+            body: Core::Lam(
+                "x".into(),
+                Box::new(Core::Lam(
+                    "y".into(),
+                    Box::new(Core::Lam(
+                        "s0".into(),
+                        Box::new(Core::Let(vec![("jp".into(), jp_rhs)], Box::new(let_body))),
+                    )),
+                )),
+            ),
+        }];
+        let changed = unpack_local_loop_con_args(&mut binds, 0);
+        assert!(changed.contains("T.joinUnpack"), "expected non-recursive join point to unpack");
+        let printed = crate::core::pretty::show(&binds[0].body);
+        assert!(
+            !printed.contains("Builtin.(,,) 1# 2# 3#"),
+            "call-site tuple construction should be eliminated:\n{printed}"
         );
     }
 }

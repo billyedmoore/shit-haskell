@@ -721,7 +721,8 @@ impl Machine {
             alloc_census::pinned(n);
         }
         heap::tag_ptr(
-            self.heap.alloc_pinned(1 + words, align, heap::header(kind::BYTES, words as u32, n as u32), pinned),
+            self.heap
+                .alloc_pinned_uninit(1 + words, align, heap::header(kind::BYTES, words as u32, n as u32), pinned),
             1,
         )
     }
