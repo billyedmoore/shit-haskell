@@ -1,6 +1,6 @@
 //! The hsc library: the front end, the Core-to-code translation and the interpreter. The `hsc`
-//! binary is the driver; an output program links this library (as a static library, which
-//! includes the runtime, `hsc-rts`) with the object code generated for it.
+//! binary is the driver; an output program links the embedded `hsc-rts` static archive with the
+//! object code generated for it.
 
 pub mod cache;
 pub mod cli;
