@@ -1,8 +1,8 @@
 # Native back end and runtime (milestone 5): design
 
-Status: the output path links generated objects with the runtime library (`libhsc.a`); the program is
-still run by the interpreter inside the runtime. This file is the design of the native machine that
-replaces the interpreter for output programs.
+Status: the output path links generated objects with the embedded `hsc-rts` runtime archive
+(`crates/hsc-rts`, compiled as a `staticlib` by `crates/hsc/build.rs` and materialized into hsc's
+cache on first use).
 
 The runtime is the `hsc-rts` crate (`crates/hsc-rts`): the `machine::…` modules named below are in
 it, and `abi` holds what the code generator and the runtime must agree on (frame kinds, machine

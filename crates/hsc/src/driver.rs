@@ -6282,7 +6282,7 @@ pub fn load_cbits(binds: &[TopBind]) {
 }
 
 /// Writes a native executable for a program: its code is generated as assembly, assembled, and
-/// linked with the hsc runtime library next to this binary.
+/// linked with the embedded hsc runtime library (`hsc-rts`).
 pub fn write_native(out: &str, binds: &[crate::core::TopBind]) -> Result<(), String> {
     write_native_with(out, binds, &[], &Default::default())
 }
@@ -6637,14 +6637,6 @@ pub fn write_native_with_rts(
     threaded: bool,
     with_rtsopts: Option<&str>,
 ) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let runtime = exe.parent().map(|d| d.join("libhsc.a")).unwrap_or_default();
-    if !runtime.is_file() {
-        return Err(format!(
-            "runtime library not found: {} (it is put beside hsc by `cargo build -p hsc`)",
-            runtime.display()
-        ));
-    }
     // The build directory sits beside the output, not in the temporary directory, which may be a small tmpfs.
     static BUILD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = BUILD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6831,12 +6823,12 @@ pub fn write_native_with_rts(
             };
             let c_objs: Vec<String> = c_objs.iter().map(|p| p.display().to_string()).collect();
             let obj_strs: Vec<String> = objs.iter().map(|p| p.display().to_string()).collect();
-            let runtime_link = cached_rts_archive(&runtime, debug).unwrap_or_else(|| runtime.clone());
+            let runtime_link = materialized_rts_archive(&dir)?;
             let r = runtime_link.display().to_string();
             let runtime_basename = runtime_link
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("libhsc.a")
+                .unwrap_or("libhsc_rts.a")
                 .to_string();
             let exclude_rts_flag = format!("-Wl,--exclude-libs,{runtime_basename}");
             let mut rsp_arg: Option<String> = None;
@@ -6983,100 +6975,44 @@ pub fn write_native_with_rts(
     result
 }
 
-/// Pre-links the runtime entry points out of `libhsc.a` with GNU `ld -r --gc-sections -S`
-/// and wraps the resulting stripped object in a single-member cached archive (`librts-<key>.a`).
-/// This drops the compiler frontend/optimizer/codegen (~150 MB of sections + DWARF) once per
-/// compiler build so every subsequent native link reads ~12 MB instead of ~161 MB.
-/// Returns `None` (falling back safely to `libhsc.a`) if `debug` or `HSC_NO_RTS_CACHE` is set
-/// or if `ld`/`ar` fail.
-#[cfg(target_os = "linux")]
-fn cached_rts_archive(runtime: &Path, debug: bool) -> Option<PathBuf> {
-    if debug || std::env::var_os("HSC_NO_RTS_CACHE").is_some() {
-        return None;
-    }
-    const RTS_EXPORT_SYMS: &[&str] = &[
-        "hsc_fexport_call",
-        "hsc_preempt",
-        "hsc_smp_active",
-        "hsc_bh_waiters",
-        "hsc_blackhole_wake",
-        "hsc_rts_threaded",
-        "hsc_rts_default_opts",
-        "hsc_blackhole",
-        "hsc_mask_restore",
-        "hsc_take_mvar",
-        "hsc_put_mvar",
-        "hsc_native_main",
-        "hsc_remember",
-        "hsc_gc",
-        "hsc_yield",
-        "hsc_prim",
-        "hsc_apply_slow",
-        "hsc_unwind",
-        "hsc_fail",
-        "hsc_lit_matches",
-        "hsc_nontermination",
-        "hsc_mk_literal",
-        "hsc_con_switch_init",
-        "hsc_caf_poisoned",
-        "hsc_coro_swap",
-        "hsc_coro_start",
-        "hsc_clean_ret",
-        "hsc_call_on_stack",
-    ];
-    let md = std::fs::metadata(runtime).ok()?;
-    let mtime = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
-    let key = md5_hex(format!("rts-v3:{}:{}:{}", runtime.display(), md.len(), mtime).as_bytes());
-    let cache_dir = crate::cache::sub_dir("rts")?;
-    let archive_path = cache_dir.join(format!("librts-{key}.a"));
-    if archive_path.is_file() {
-        return Some(archive_path);
-    }
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_dir = cache_dir.join(format!(".tmp-rts-{}-{seq}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).ok()?;
-    let rts_o = tmp_dir.join("rts.o");
-    let rts_a = tmp_dir.join(format!("librts-{key}.a"));
-    let mut ld_cmd = std::process::Command::new("ld");
-    ld_cmd
-        .args(["-r", "--gc-sections", "-S"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    for sym in RTS_EXPORT_SYMS {
-        ld_cmd.arg("-u").arg(sym);
-    }
-    ld_cmd.arg(runtime).arg("-o").arg(&rts_o);
-    let built = ld_cmd
-        .status()
-        .ok()
-        .is_some_and(|st| st.success())
-        && std::process::Command::new("ar")
-            .args(["crs"])
-            .arg(&rts_a)
-            .arg(&rts_o)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .ok()
-            .is_some_and(|st| st.success());
-    let res = if built {
-        let _ = std::fs::rename(&rts_a, &archive_path);
-        archive_path.is_file().then_some(archive_path)
-    } else {
-        None
-    };
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    res
-}
+/// The `hsc-rts` static archive compiled by `crates/hsc/build.rs` and embedded in `hsc`.
+static EMBEDDED_RTS: &[u8] = include_bytes!(env!("HSC_RTS_ARCHIVE"));
 
-#[cfg(not(target_os = "linux"))]
-fn cached_rts_archive(_runtime: &Path, _debug: bool) -> Option<PathBuf> {
-    None
+/// Materializes the embedded `hsc-rts` static archive on disk for the system linker.
+///
+/// Normally written once per compiler build under `~/.cache/hsc/rts/<compiler_id>/` via an
+/// atomic temp-file + rename so concurrent `hsc --native` invocations never observe a partial
+/// archive. Falls back to `build_dir` when caching is disabled (`HSC_NO_CACHE`) or the cache
+/// directory is not writable.
+fn materialized_rts_archive(build_dir: &Path) -> Result<PathBuf, String> {
+    const RTS_FILENAME: &str = concat!("libhsc_rts-", env!("HSC_RTS_HASH"), ".a");
+    let expected_len = EMBEDDED_RTS.len() as u64;
+    if let Some(cache_dir) = crate::cache::sub_dir("rts") {
+        let path = cache_dir.join(RTS_FILENAME);
+        if std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == expected_len) {
+            return Ok(path);
+        }
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = cache_dir.join(format!(".tmp-rts-{}-{seq}.a", std::process::id()));
+        if std::fs::write(&tmp, EMBEDDED_RTS).is_ok() {
+            if std::fs::rename(&tmp, &path).is_ok()
+                || std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == expected_len)
+            {
+                let _ = std::fs::remove_file(&tmp);
+                return Ok(path);
+            }
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    let fallback = build_dir.join(RTS_FILENAME);
+    std::fs::write(&fallback, EMBEDDED_RTS)
+        .map_err(|e| format!("failed to write runtime archive {}: {e}", fallback.display()))?;
+    Ok(fallback)
 }
 
 /// Probes once for a fast GNU-compatible linker (`mold`, `lld`, or `gold`) on Linux so native
-/// links with `--gc-sections` over `libhsc.a` avoid single-threaded `ld.bfd`. Disabled when
+/// links with `--gc-sections` over `libhsc_rts.a` avoid single-threaded `ld.bfd`. Disabled when
 /// `HSC_NO_FAST_LD` is set.
 #[cfg(target_os = "linux")]
 fn fast_ld_flag() -> Option<&'static str> {
