@@ -5,7 +5,7 @@
 use super::heap::{self, kind, Word};
 use super::prims::{force_arg, int_value};
 use super::Machine;
-use crate::native::codegen::DOUBLE;
+use crate::machine::heap::kind::DOUBLE;
 
 /// An `Int#` argument (forced).
 fn i(m: &mut Machine, k: usize) -> Option<i64> {
@@ -419,7 +419,7 @@ impl NumOp {
             return Some(pair);
         }
         // Sized `Int8/16/32/64` and `Word8/16/32/64` aliases.
-        if let Some((base, n)) = crate::interp::prims_ghc::sized_alias(name) {
+        if let Some((base, n)) = crate::primops::sized_alias(name) {
             if let Some(op) = Self::classify_base(base) {
                 return Some((op, Narrow::from_name(n)));
             }
@@ -935,7 +935,7 @@ impl NumOp {
             }
             Self::DataToTag => {
                 let Some(v) = force_fast(m, 0) else { return 0 };
-                let tag = crate::interp::prims::con_tag(m.con_name(v));
+                let tag = crate::primops::con_tag(m.con_name(v));
                 int_value(m, tag)
             }
             Self::PtrEq => int_value(m, (heap::untag(m.args[0]) == heap::untag(m.args[1])) as i64),
@@ -1094,7 +1094,7 @@ impl NumOp {
             }
             Self::Double2Int => {
                 let Some(x) = d_fast(m, 0) else { return 0 };
-                int_value(m, crate::interp::prims_ghc::double_to_int(x))
+                int_value(m, crate::primops::double_to_int(x))
             }
             Self::AddF | Self::SubF | Self::MulF | Self::DivF => {
                 let (Some(a), Some(b)) = (d_fast(m, 0), d_fast(m, 1)) else { return 0 };
@@ -1141,7 +1141,7 @@ impl NumOp {
             }
             Self::Float2Int => {
                 let Some(x) = d_fast(m, 0) else { return 0 };
-                int_value(m, crate::interp::prims_ghc::float_to_int(x as f32))
+                int_value(m, crate::primops::float_to_int(x as f32))
             }
             Self::CastDoubleToWord64 => {
                 let Some(x) = d_fast(m, 0) else { return 0 };
@@ -1693,7 +1693,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
                 let Some(x) = w(m, k) else { return Some(0) };
                 ws.push(x);
             }
-            let Some(rs) = crate::interp::prims_ghc::wide_op(name, &ws) else {
+            let Some(rs) = crate::primops::wide_op(name, &ws) else {
                 m.exc = m.error_value("divide by zero");
                 return Some(0);
             };
@@ -1790,15 +1790,15 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
         }
         "double2Int#" => {
             let Some(x) = d(m, 0) else { return Some(0) };
-            int(m, crate::interp::prims_ghc::double_to_int(x))
+            int(m, crate::primops::double_to_int(x))
         }
         "float2Int#" => {
             let Some(x) = d(m, 0) else { return Some(0) };
-            int(m, crate::interp::prims_ghc::float_to_int(x as f32))
+            int(m, crate::primops::float_to_int(x as f32))
         }
-        n if crate::interp::prims_ghc::bit_op(n, 0).is_some() => {
+        n if crate::primops::bit_op(n, 0).is_some() => {
             let Some(a) = w(m, 0) else { return Some(0) };
-            int(m, crate::interp::prims_ghc::bit_op(n, a).unwrap_or(0))
+            int(m, crate::primops::bit_op(n, a).unwrap_or(0))
         }
         "bitReverse#" => {
             let Some(a) = w(m, 0) else { return Some(0) };
@@ -1938,9 +1938,9 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
                     "sinh" => xf.sinh(),
                     "cosh" => xf.cosh(),
                     "tanh" => xf.tanh(),
-                    "asinh" => crate::interp::prims_ghc::libmf("asinh", xf),
-                    "acosh" => crate::interp::prims_ghc::libmf("acosh", xf),
-                    "atanh" => crate::interp::prims_ghc::libmf("atanh", xf),
+                    "asinh" => crate::primops::libmf("asinh", xf),
+                    "acosh" => crate::primops::libmf("acosh", xf),
+                    "atanh" => crate::primops::libmf("atanh", xf),
                     _ => xf,
                 };
                 rf as f64
@@ -1963,9 +1963,9 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
                     "sinh" => x.sinh(),
                     "cosh" => x.cosh(),
                     "tanh" => x.tanh(),
-                    "asinh" => crate::interp::prims_ghc::libm("asinh", x),
-                    "acosh" => crate::interp::prims_ghc::libm("acosh", x),
-                    "atanh" => crate::interp::prims_ghc::libm("atanh", x),
+                    "asinh" => crate::primops::libm("asinh", x),
+                    "acosh" => crate::primops::libm("acosh", x),
+                    "atanh" => crate::primops::libm("atanh", x),
                     _ => x,
                 }
             };

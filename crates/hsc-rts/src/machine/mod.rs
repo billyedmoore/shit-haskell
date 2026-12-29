@@ -38,7 +38,7 @@ const REM_WORDS: usize = 1 << 8;
 pub const ARG_SLOTS: usize = 16;
 
 // Generated code writes `resume` at this offset (`native::codegen::mach::RESUME`).
-const _: () = assert!(std::mem::offset_of!(Machine, resume) == crate::native::codegen::mach::RESUME as usize);
+const _: () = assert!(std::mem::offset_of!(Machine, resume) == crate::abi::mach::RESUME as usize);
 
 /// The machine record. The first fields are the layout generated code uses.
 #[repr(C)]
@@ -265,7 +265,7 @@ impl Machine {
         let nprims = prog.nprims;
         // `prims::con_value` takes the runtime's constructors' ids from their position.
         #[cfg(debug_assertions)]
-        for (i, c) in crate::native::RTS_CONS.iter().enumerate() {
+        for (i, c) in crate::abi::RTS_CONS.iter().enumerate() {
             debug_assert_eq!(
                 (i < prog.ncons).then(|| prog.con_name(i)),
                 Some(*c),
@@ -610,7 +610,7 @@ impl Machine {
             // SAFETY: `rts_raw` points to immutable `.rodata` entries emitted by codegen.
             let [off, len, _] = unsafe { *ptr.add(i) };
             let name = unsafe { std::slice::from_raw_parts(base.add(off as usize), len as usize) };
-            std::str::from_utf8(name).is_ok_and(|n| crate::core::foreign_export(n).is_some())
+            std::str::from_utf8(name).is_ok_and(|n| crate::ccall::foreign_export(n).is_some())
         })
     }
 
@@ -1091,16 +1091,16 @@ impl Machine {
         eprintln!("  stack: {} words", stack_top.saturating_sub(self.sp) / 8);
         // The frames on the stack, by kind and body.
         let mut frames: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        let mut p = self.sp + 8 * crate::native::codegen::frame::words(self.top);
+        let mut p = self.sp + 8 * crate::abi::frame::words(self.top);
         loop {
             let ret = self.ret_at(p);
             if ret == 0 {
                 break;
             }
             let fkind = frame_word(ret, 16);
-            let size = crate::native::codegen::frame::words(frame_word(ret, 8));
+            let size = crate::abi::frame::words(frame_word(ret, 8));
             p += 8;
-            use crate::native::codegen::frame;
+            use crate::abi::frame;
             let what = match fkind {
                 frame::BODY | frame::BODY_MAP | frame::BODY_MAP256 => {
                     p += 8 * size;
@@ -1141,7 +1141,7 @@ impl Machine {
     /// The bodies of the frames on the stack, innermost first (for diagnostics).
     pub fn stack_bodies(&self) -> Vec<String> {
         let mut out = Vec::new();
-        let mut p = self.sp + 8 * crate::native::codegen::frame::words(self.top);
+        let mut p = self.sp + 8 * crate::abi::frame::words(self.top);
         for _ in 0..64 {
             let ret = self.ret_at(p);
             if ret == 0 {
@@ -1149,15 +1149,15 @@ impl Machine {
             }
             out.push(self.body_name(ret));
             let fkind = frame_word(ret, 16);
-            let size = crate::native::codegen::frame::words(frame_word(ret, 8));
+            let size = crate::abi::frame::words(frame_word(ret, 8));
             p += 8;
             match fkind {
-                crate::native::codegen::frame::BODY
-                | crate::native::codegen::frame::BODY_MAP
-                | crate::native::codegen::frame::BODY_MAP256 => p += 8 * size,
-                crate::native::codegen::frame::UPDATE => p += 8,
-                crate::native::codegen::frame::CATCH | crate::native::codegen::frame::MASK => p += 8,
-                crate::native::codegen::frame::APPLY => {
+                crate::abi::frame::BODY
+                | crate::abi::frame::BODY_MAP
+                | crate::abi::frame::BODY_MAP256 => p += 8 * size,
+                crate::abi::frame::UPDATE => p += 8,
+                crate::abi::frame::CATCH | crate::abi::frame::MASK => p += 8,
+                crate::abi::frame::APPLY => {
                     let n = unsafe { *(p as *const Word) };
                     p += 8 * (1 + n);
                 }
@@ -1323,7 +1323,7 @@ fn stack_walk(
     sp: Word, top: Word, out: &mut Vec<*mut Word>, stop: Word, real: (Word, Word), mut split: Option<&mut Split>,
     mut codes: Option<&mut Vec<Word>>,
 ) {
-    use crate::native::codegen::frame;
+    use crate::abi::frame;
     let mut p = sp;
     let mut top = top;
     // The words walked, and whether the last frame was a body's frame with pointer words.
@@ -1629,7 +1629,7 @@ mod nursery_soft_start_tests {
     /// Builds a valid 4-byte-aligned `.rodata`-style `con_names` table containing `RTS_CONS` so
     /// `Machine::new` satisfies its debug constructor-order assertion without unaligned reads.
     fn rts_con_names_table() -> (Vec<u32>, usize) {
-        let cons = crate::native::RTS_CONS;
+        let cons = crate::abi::RTS_CONS;
         let header_bytes = cons.len() * 8;
         let mut words = vec![0u32; cons.len() * 2];
         let mut bytes: Vec<u8> = Vec::new();

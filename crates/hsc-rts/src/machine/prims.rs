@@ -4,8 +4,8 @@
 
 use super::heap::{self, kind, Word};
 use super::Machine;
-use crate::interp::bigint::{limb64, limb64_count, BigInt};
-use crate::native::codegen::{CHAR, INT};
+use crate::bigint::{limb64, limb64_count, BigInt};
+use crate::machine::heap::kind::{CHAR, INT};
 
 // Immutable machine integers. Static cells cover `-256..=4095` so hot table lookups (such as
 // GHC's Alex/Happy lexer/parser state and rule tables) return pre-allocated static INT cells
@@ -398,10 +398,10 @@ fn dispatch_ordinary(m: &mut Machine, name: &str, nargs: usize) -> Word {
 fn finish_ordinary(m: &mut Machine, name: &str, nargs: usize) -> Word {
     match () {
         _ if std::mem::take(&mut m.prim_failed) => 0,
-        _ if crate::interp::prims_ghc::small_alias(name).is_some() => {
-            run(m, crate::interp::prims_ghc::small_alias(name).expect("an alias"), nargs)
+        _ if crate::primops::small_alias(name).is_some() => {
+            run(m, crate::primops::small_alias(name).expect("an alias"), nargs)
         }
-        _ => match crate::interp::prims_ghc::sized_alias(name) {
+        _ => match crate::primops::sized_alias(name) {
             // Int64#, Word64# and the sized Int/Word operations: the base operation, narrowed.
             Some((base, narrow)) => {
                 let r = run(m, base, nargs);
@@ -440,7 +440,7 @@ pub fn literal(m: &mut Machine, text: &str, kind: u64) -> Word {
         2 => {
             // A fractional literal is a `Ratio Integer`: `numerator :% denominator`. The parts are kept
             // as roots while the next one is built.
-            let (num, den) = super::super::interp::prims::ratio_parts(text);
+            let (num, den) = crate::literals::ratio_parts(text);
             let nv = integer_value(m, num);
             m.stable.push(nv);
             let dv = integer_value(m, den);
@@ -494,7 +494,7 @@ pub fn string_list(m: &mut Machine, text: &str) -> Word {
     let nil = con_value(m, "Builtin.[]", 0, &[]);
     let mut list = nil;
     for c in chars.iter().rev() {
-        let ch = char_code_value(m, crate::syntax::lexer::char_code(*c));
+        let ch = char_code_value(m, crate::literals::char_code(*c));
         list = con_value(m, "Builtin.:", 2, &[ch, list]);
     }
     list
@@ -536,10 +536,10 @@ pub fn char_code_value(m: &mut Machine, c: u32) -> Word {
 }
 
 /// Static nullary constructor cells for every constructor in `RTS_CONS` (same order as `RTS_CONS`).
-static STATIC_RTS_NULLARY: [[Word; 2]; crate::native::RTS_CONS.len()] = {
-    let mut cells = [[0; 2]; crate::native::RTS_CONS.len()];
+static STATIC_RTS_NULLARY: [[Word; 2]; crate::abi::RTS_CONS.len()] = {
+    let mut cells = [[0; 2]; crate::abi::RTS_CONS.len()];
     let mut i = 0;
-    while i < crate::native::RTS_CONS.len() {
+    while i < crate::abi::RTS_CONS.len() {
         cells[i] = [heap::header(kind::CON, 0, i as u32), 0];
         i += 1;
     }
@@ -548,7 +548,7 @@ static STATIC_RTS_NULLARY: [[Word; 2]; crate::native::RTS_CONS.len()] = {
 
 /// Dynamic 3-bit pointer tags for `RTS_CONS` in exact `RTS_CONS` order:
 /// `()`, `(,)`, `(,,)`, `:`, `[]`, `ErrorCall`, `Just`, `Nothing`, `:%`, `IN`, `IP`, `IS`, `False`, `True`.
-pub(super) const RTS_CON_TAGS: [u8; crate::native::RTS_CONS.len()] = [
+pub(super) const RTS_CON_TAGS: [u8; crate::abi::RTS_CONS.len()] = [
     1, 1, 1, 2, 1, 1, 2, 1, 1, 3, 2, 1, 1, 2,
 ];
 
@@ -625,7 +625,7 @@ pub fn con3_id(m: &mut Machine, id: u32, f0: Word, f1: Word, f2: Word) -> Word {
 pub fn con_value(m: &mut Machine, name: &str, arity: usize, fields: &[Word]) -> Word {
     // The runtime's own constructors (tuples of IO results, lists, Bool) have the first ids, in
     // `RTS_CONS` order (codegen registers them first): found without hashing the name.
-    let id = match crate::native::RTS_CONS.iter().position(|c| *c == name) {
+    let id = match crate::abi::RTS_CONS.iter().position(|c| *c == name) {
         Some(i) => {
             if arity == 0 {
                 return static_rts_nullary(i);

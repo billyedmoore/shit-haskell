@@ -4,6 +4,7 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
+hsc-rts = { path = "../hsc-rts" }
 
 [dev-dependencies]
 hsc-testkit = { path = "../hsc-testkit" }

@@ -191,8 +191,13 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 name = "hsc"
 version = "0.1.0"
 dependencies = [
+ "hsc-rts",
  "hsc-testkit",
 ]
+
+[[package]]
+name = "hsc-rts"
+version = "0.1.0"
 
 [[package]]
 name = "hsc-testkit"

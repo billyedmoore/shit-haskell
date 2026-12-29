@@ -1111,39 +1111,7 @@ pub fn ratio_literal(text: &str, ratio: &'static str) -> Value {
     con_value(ratio, vec![integer_con(num), integer_con(den)])
 }
 
-/// The numerator and denominator of a fractional literal's text, in lowest terms.
-pub fn ratio_parts(text: &str) -> (BigInt, BigInt) {
-    let (neg, body) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text),
-    };
-    let (mantissa, exp) = match body.split_once(['e', 'E']) {
-        Some((m, e)) => (m, e.parse::<i64>().unwrap_or(0)),
-        None => (body, 0),
-    };
-    let (int_digits, frac_digits) = match mantissa.split_once('.') {
-        Some((i, f)) => (i, f),
-        None => (mantissa, ""),
-    };
-    let digits = format!("{int_digits}{frac_digits}");
-    let mut num = BigInt::parse(&digits).unwrap_or_else(BigInt::zero);
-    let scale = exp - frac_digits.len() as i64;
-    let mut den = BigInt::from_i64(1);
-    if scale >= 0 {
-        num = num.mul(&BigInt::pow10(scale as u32));
-    } else {
-        den = BigInt::pow10((-scale) as u32);
-    }
-    if neg {
-        num = num.neg();
-    }
-    let g = num.gcd(&den);
-    if !g.is_zero() && g != BigInt::from_i64(1) {
-        num = num.quot_rem(&g).0;
-        den = den.quot_rem(&g).0;
-    }
-    (num, den)
-}
+pub use hsc_rts::literals::ratio_parts;
 
 #[allow(dead_code)]
 fn unused(_: &RefCell<Thunk>) {}
@@ -1162,15 +1130,7 @@ fn int_or_char(rt: &Runtime, c: &Cell) -> Result<i64, RtError> {
     }
 }
 
-/// The position of a constructor in its type, for `dataToTag#` (Bool only for now).
-pub fn con_tag(name: &str) -> i64 {
-    match name {
-        "GHC.Types.False" | "Base.False" => 0,
-        "GHC.Types.True" | "Base.True" => 1,
-        _ => 0,
-    }
-}
-
+pub use hsc_rts::primops::con_tag;
 
 /// The value conversion of a sized-integer primop such as `wordToWord8#` or `int8ToInt#`.
 fn sized_conversion(name: &str) -> Option<fn(i64) -> i64> {

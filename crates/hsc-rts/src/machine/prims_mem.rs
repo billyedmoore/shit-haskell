@@ -178,7 +178,7 @@ fn raw_addr_forced(m: &Machine, a: Word) -> *mut u8 {
 
 impl MemOp {
     pub(super) fn classify(name: &str) -> Option<Self> {
-        let name = crate::interp::prims_ghc::small_alias(name).unwrap_or(name);
+        let name = crate::primops::small_alias(name).unwrap_or(name);
         Some(match name {
             "newMutVar#" => Self::NewMutVar,
             "readMutVar#" => Self::ReadMutVar,

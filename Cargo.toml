@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/difftest", "crates/hsc", "crates/hsc-testkit", "crates/church", "crates/hsfuzz"]
+members = ["crates/difftest", "crates/hsc", "crates/hsc-rts", "crates/hsc-testkit", "crates/church", "crates/hsfuzz"]
 
 [workspace.package]
 edition = "2021"

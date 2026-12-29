@@ -8,7 +8,7 @@ Generates randomized valid Haskell programs stressing tricky semantics:
   2. strictness  - seq, pseq, evaluate, infinite lists/knots, mutual recursion,
                    polymorphic let/where, strictness order probes, newtype vs data.
   3. numerics    - Int/Int8..64, Word/Word8..64, Integer (BigInt multi-limb div/rem/
-                   divMod/shift/bitwise/pow/gcd/toDouble in interp/bigint.rs),
+                   divMod/shift/bitwise/pow/gcd/toDouble in crates/hsc-rts/src/bigint.rs),
                    Float/Double (NaN, -0.0, Inf, subnormals, encodeFloat/decodeFloat).
   4. concurrency - deterministic forkIO, MVar (readers/takers/putters/try*),
                    STM/TVar/retry/orElse/catchSTM, mask/uninterruptibleMask/throwTo,

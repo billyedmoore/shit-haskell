@@ -15,6 +15,20 @@
 
 use std::ffi::{c_void, CString};
 
+/// The name part of a foreign export's binding: `M.$fexport:<args>><result>:<symbol>`, with the
+/// C classes of this module (see the compiler's `tc::decls::foreign_export`).
+pub const FOREIGN_EXPORT_PREFIX: &str = "$fexport:";
+
+/// A foreign export's binding: its argument classes, result class, whether it is an IO action
+/// (a `!` after the result class: it takes the state token) and C symbol.
+pub fn foreign_export(name: &str) -> Option<(&str, char, bool, &str)> {
+    let at = name.find(".$fexport:")?;
+    let rest = &name[at + 1 + FOREIGN_EXPORT_PREFIX.len()..];
+    let (sig, sym) = rest.split_once(':')?;
+    let (args, ret) = sig.split_once('>')?;
+    Some((args, ret.chars().next()?, ret.ends_with('!'), sym))
+}
+
 extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
     fn dlopen(file: *const std::ffi::c_char, mode: i32) -> *mut c_void;
@@ -506,7 +520,7 @@ pub fn capi_stubs(prims: &[String]) -> Option<String> {
 }
 
 /// The C functions of a program's foreign exports (their bindings' names, see
-/// `crate::core::foreign_export`): each packs its arguments and calls the runtime's
+/// `foreign_export`): each packs its arguments and calls the runtime's
 /// `hsc_fexport_call`, which runs the binding. None when there are none.
 pub fn export_stubs(names: &[&str]) -> Option<String> {
     let mut out = String::from(
@@ -515,7 +529,7 @@ pub fn export_stubs(names: &[&str]) -> Option<String> {
     );
     let mut seen: Vec<&str> = Vec::new();
     for name in names {
-        let Some((args, ret, _, sym)) = crate::core::foreign_export(name) else { continue };
+        let Some((args, ret, _, sym)) = foreign_export(name) else { continue };
         if seen.contains(&sym) {
             continue;
         }
@@ -924,10 +938,22 @@ pub fn run_c_finalizers(fins: Vec<(u64, u64, bool, u64)>) {
 /// leave it unset). The pointer keeps the native runtime out of the `hsc` binary.
 static NATIVE_EXPORT_CALL: std::sync::atomic::AtomicPtr<()> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
-type ExportCall = unsafe fn(&str, *const u64, *const f64) -> Result<u64, String>;
+/// How an interpreted program answers one (set when the interpreter starts running a program).
+/// The pointer keeps the interpreter, which is part of the compiler, out of the runtime.
+static INTERP_EXPORT_CALL: std::sync::atomic::AtomicPtr<()> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Runs a foreign export's binding on the C arguments (see `hsc_fexport_call`).
+pub type ExportCall = unsafe fn(&str, *const u64, *const f64) -> Result<u64, String>;
 
 pub fn set_native_export_call(f: ExportCall) {
     NATIVE_EXPORT_CALL.store(f as *mut (), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Sets the interpreter's answers to foreign export calls and `wrapper` callbacks, which apply
+/// when the native runtime has not set its own.
+pub fn set_interp_calls(export: ExportCall, wrapper: WrapperCall) {
+    INTERP_EXPORT_CALL.store(export as *mut (), std::sync::atomic::Ordering::Relaxed);
+    INTERP_WRAPPER_CALL.store(wrapper as *mut (), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// A foreign export called from C (the stubs of `export_stubs`): runs the export's binding `name`
@@ -940,14 +966,18 @@ pub fn set_native_export_call(f: ExportCall) {
 pub unsafe extern "C" fn hsc_fexport_call(name: *const std::ffi::c_char, ints: *const u64, floats: *const f64) -> u64 {
     let name = std::ffi::CStr::from_ptr(name).to_str().unwrap_or("");
     let native = NATIVE_EXPORT_CALL.load(std::sync::atomic::Ordering::Relaxed);
-    let answer = if native.is_null() {
-        crate::interp::ffi::export_call(name, ints, floats)
-    } else {
+    let interp = INTERP_EXPORT_CALL.load(std::sync::atomic::Ordering::Relaxed);
+    let answer = if !native.is_null() {
         // SAFETY: only `set_native_export_call` stores it.
         std::mem::transmute::<*mut (), ExportCall>(native)(name, ints, floats)
+    } else if !interp.is_null() {
+        // SAFETY: only `set_interp_calls` stores it.
+        std::mem::transmute::<*mut (), ExportCall>(interp)(name, ints, floats)
+    } else {
+        Err("no program runs".into())
     };
     answer.unwrap_or_else(|why| {
-        eprintln!("hsc runtime: foreign export {}: {why}", crate::core::foreign_export(name).map_or(name, |e| e.3));
+        eprintln!("hsc runtime: foreign export {}: {why}", foreign_export(name).map_or(name, |e| e.3));
         std::process::exit(1)
     })
 }
@@ -965,7 +995,11 @@ pub fn parse_wrapper(sym: &str) -> Option<bool> {
 /// Native runtime callback for `foreign import ccall "wrapper"` closures (unset in interpreter).
 static NATIVE_WRAPPER_CALL: std::sync::atomic::AtomicPtr<()> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
-type WrapperCall = unsafe fn(usize, &str, char, bool, *const u64, *const f64) -> Result<u64, String>;
+/// The interpreter's (see `set_interp_calls`).
+static INTERP_WRAPPER_CALL: std::sync::atomic::AtomicPtr<()> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Runs the Haskell function behind a `wrapper` closure on the C arguments.
+pub type WrapperCall = unsafe fn(usize, &str, char, bool, *const u64, *const f64) -> Result<u64, String>;
 
 pub fn set_native_wrapper_call(f: WrapperCall) {
     NATIVE_WRAPPER_CALL.store(f as *mut (), std::sync::atomic::Ordering::Relaxed);
@@ -1122,19 +1156,24 @@ extern "C" fn hsc_wrapper_dispatch(
             }
         }
         let native = NATIVE_WRAPPER_CALL.load(std::sync::atomic::Ordering::Relaxed);
-        let answer = if native.is_null() {
-            crate::interp::ffi::wrapper_call(slot.stable_idx, &slot.args, slot.ret, slot.io, ints.as_ptr(), floats.as_ptr())
+        let interp = INTERP_WRAPPER_CALL.load(std::sync::atomic::Ordering::Relaxed);
+        let call = if !native.is_null() {
+            native
+        } else if !interp.is_null() {
+            interp
         } else {
-            // SAFETY: only `set_native_wrapper_call` stores it.
-            std::mem::transmute::<*mut (), WrapperCall>(native)(
-                slot.stable_idx,
-                &slot.args,
-                slot.ret,
-                slot.io,
-                ints.as_ptr(),
-                floats.as_ptr(),
-            )
+            eprintln!("hsc runtime: foreign wrapper callback failed: no program runs");
+            std::process::exit(1)
         };
+        // SAFETY: only `set_native_wrapper_call` and `set_interp_calls` store them.
+        let answer = std::mem::transmute::<*mut (), WrapperCall>(call)(
+            slot.stable_idx,
+            &slot.args,
+            slot.ret,
+            slot.io,
+            ints.as_ptr(),
+            floats.as_ptr(),
+        );
         let bits = answer.unwrap_or_else(|why| {
             eprintln!("hsc runtime: foreign wrapper callback failed: {why}");
             std::process::exit(1)

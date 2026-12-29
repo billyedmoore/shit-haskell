@@ -4,6 +4,10 @@ Status: the output path links generated objects with the runtime library (`libhs
 still run by the interpreter inside the runtime. This file is the design of the native machine that
 replaces the interpreter for output programs.
 
+The runtime is the `hsc-rts` crate (`crates/hsc-rts`): the `machine::…` modules named below are in
+it, and `abi` holds what the code generator and the runtime must agree on (frame kinds, machine
+record offsets, the constructors the runtime builds).
+
 ## Goals and the rule for each choice
 
 - Output programs are machine code (x86-64, AT&T assembly text assembled by `gcc -c`, linked by gcc).

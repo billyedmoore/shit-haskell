@@ -501,7 +501,7 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             let _ = addr_arg(m, 0)?;
             let (ctx, co) = addr_arg(m, 0)?;
             // SAFETY: the context is a live byte array of the RTS's size, and no collection runs here.
-            crate::interp::md5::init(unsafe { std::slice::from_raw_parts_mut(raw(ctx, co), crate::interp::md5::CONTEXT_SIZE) });
+            crate::md5::init(unsafe { std::slice::from_raw_parts_mut(raw(ctx, co), crate::md5::CONTEXT_SIZE) });
             ret_unit(m)
         }
         "__hsbase_MD5Update" => {
@@ -514,11 +514,11 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             // SAFETY: both are live byte arrays of the stated sizes; no collection runs during the call.
             let (c, d) = unsafe {
                 (
-                    std::slice::from_raw_parts_mut(raw(ctx, co), crate::interp::md5::CONTEXT_SIZE),
+                    std::slice::from_raw_parts_mut(raw(ctx, co), crate::md5::CONTEXT_SIZE),
                     std::slice::from_raw_parts(raw(data, doff), n),
                 )
             };
-            crate::interp::md5::update(c, d);
+            crate::md5::update(c, d);
             ret_unit(m)
         }
         "__hsbase_MD5Final" => {
@@ -528,8 +528,8 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             let (ctx, co) = addr_arg(m, 1)?;
             // SAFETY: the digest is 16 bytes and the context is the RTS's size, both live byte arrays.
             unsafe {
-                let c = std::slice::from_raw_parts_mut(raw(ctx, co), crate::interp::md5::CONTEXT_SIZE);
-                let d = crate::interp::md5::finish(c);
+                let c = std::slice::from_raw_parts_mut(raw(ctx, co), crate::md5::CONTEXT_SIZE);
+                let d = crate::md5::finish(c);
                 std::slice::from_raw_parts_mut(raw(digest, doff), 16).copy_from_slice(&d);
             }
             ret_unit(m)
